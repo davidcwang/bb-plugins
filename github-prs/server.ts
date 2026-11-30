@@ -54,6 +54,8 @@ export const rpcContract = defineRpcContract({
     input: z.object({ refresh: z.boolean().default(false) }),
     output: z.object({
       prs: z.array(prSummarySchema),
+      /** PR keys you hid from the list. */
+      hidden: z.array(z.string()),
       fetchedAt: z.string(),
       syncing: z.boolean(),
       error: z.string().nullable(),
@@ -134,6 +136,7 @@ export const rpcContract = defineRpcContract({
     input: z.object({ ref: prRefSchema, paths: z.array(z.string().min(1)).max(80) }),
     output: z.object({ files: z.record(z.string(), z.string().nullable()) }),
   },
+  pr_hide: { input: z.object({ ref: prRefSchema, hidden: z.boolean() }), output: z.object({ hidden: z.array(z.string()) }) },
   model_get: {
     input: z.null(),
     output: z.object({ selection: workerModelSchema.nullable(), fallback: workerModelSchema.nullable() }),
@@ -580,6 +583,21 @@ export default async function plugin(bb: BbPluginApi) {
     })();
   }
 
+  const HIDDEN_KEY = "hiddenPrs";
+  async function readHidden(): Promise<string[]> {
+    return (await bb.storage.kv.get<string[]>(HIDDEN_KEY)) ?? [];
+  }
+  async function setHidden(ref: PrRef, hidden: boolean): Promise<string[]> {
+    const key = prKey(ref);
+    const cur = new Set(await readHidden());
+    if (hidden) cur.add(key);
+    else cur.delete(key);
+    const list = [...cur].sort();
+    await bb.storage.kv.set(HIDDEN_KEY, list);
+    bb.realtime.publish(CHANGED, { kind: "list" });
+    return list;
+  }
+
   async function listPrs(refresh: boolean) {
     const cached = (await bb.storage.kv.get<{ prs: PrSummary[]; fetchedAt: string }>(LIST_KEY)) ?? null;
     if (cached === null) {
@@ -587,10 +605,10 @@ export default async function plugin(bb: BbPluginApi) {
       const result = { prs, fetchedAt: new Date().toISOString() };
       await bb.storage.kv.set(LIST_KEY, result);
       prefetchDetails(prs);
-      return { ...result, syncing: false, error: null };
+      return { ...result, hidden: await readHidden(), syncing: false, error: null };
     }
     if (refresh || Date.now() - Date.parse(cached.fetchedAt) >= LIST_TTL_MS) startListSync();
-    return { ...cached, syncing: syncing.has("list"), error: null };
+    return { ...cached, hidden: await readHidden(), syncing: syncing.has("list"), error: null };
   }
 
   async function fetchDetail(ref: PrRef): Promise<PrDetail> {
@@ -1773,6 +1791,7 @@ export default async function plugin(bb: BbPluginApi) {
     finding_locate: (ref) => startLocate(ref),
     file_at_head: ({ ref, path }) => fileAtHead(ref, path),
     files_at_head: async ({ ref, paths }) => ({ files: await filesAtHead(ref, paths) }),
+    pr_hide: async ({ ref, hidden }) => ({ hidden: await setHidden(ref, hidden) }),
     model_get: async () => ({ selection: await readWorkerModel(), fallback: await fallbackWorkerModel() }),
     model_set: async ({ selection }) => {
       if (selection === null) await bb.storage.kv.delete(WORKER_MODEL_KEY);
@@ -1809,6 +1828,8 @@ export default async function plugin(bb: BbPluginApi) {
             } else {
               ({ prs, error } = await listPrs(false));
             }
+            const hiddenKeys = new Set(await readHidden());
+            prs = prs.filter((p) => !hiddenKeys.has(prKey(p)));
             if (input.options.json) return { exitCode: 0, stdout: `${JSON.stringify(prs)}\n` };
             const lines = prs.map(
               (p) =>
@@ -1838,6 +1859,17 @@ export default async function plugin(bb: BbPluginApi) {
             const ref = parseKey(input.positionals.pr);
             const w = await startWalkthrough(ref);
             return { exitCode: 0, stdout: `Walkthrough ${w.status} (worker thread ${w.threadId ?? "?"}).\n` };
+          },
+        }),
+        hide: cliCommand({
+          summary: "Hide a PR from the panel's lists (or --show to bring it back)",
+          positionals: [{ name: "pr", description: "owner/repo#number", required: true }],
+          options: { show: { type: "boolean", description: "Unhide instead" } },
+          async run(input) {
+            const ref = parseKey(input.positionals.pr);
+            const show = input.options.show === true;
+            await setHidden(ref, !show);
+            return { exitCode: 0, stdout: `${show ? "Unhid" : "Hid"} ${prKey(ref)}.\n` };
           },
         }),
         locate: cliCommand({

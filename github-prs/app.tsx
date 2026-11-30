@@ -249,8 +249,19 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
   const [listTab, setListTab] = useState<"mine" | "review">(() =>
     window.localStorage.getItem("ghpr:listTab") === "review" ? "review" : "mine",
   );
-  const mine = (prs ?? []).filter((p) => p.role !== "reviewer");
-  const reviewing = (prs ?? []).filter((p) => p.role === "reviewer");
+  const [hidden, setHidden] = useState<string[]>([]);
+  const hiddenSet = new Set(hidden);
+  const visible = (prs ?? []).filter((p) => !hiddenSet.has(prKey(p)));
+  const hiddenPrs = (prs ?? []).filter((p) => hiddenSet.has(prKey(p)));
+  const toggleHidden = (pr: PrSummary, hide: boolean) => {
+    setHidden((h) => (hide ? [...h, prKey(pr)] : h.filter((k) => k !== prKey(pr))));
+    rpc.call("pr_hide", { ref: { owner: pr.owner, repo: pr.repo, number: pr.number }, hidden: hide }).then(
+      (r) => setHidden(r.hidden),
+      (c) => setError(describe(c)),
+    );
+  };
+  const mine = visible.filter((p) => p.role !== "reviewer");
+  const reviewing = visible.filter((p) => p.role === "reviewer");
   // Approved and not re-requested: done for now, shown apart until merged.
   const isDone = (p: PrSummary) => p.myReviewState === "APPROVED" && !p.reviewRequested;
   const toReview = reviewing.filter((p) => !isDone(p));
@@ -262,6 +273,7 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
         .call("prs_list", { refresh })
         .then((r) => {
           setPrs(r.prs);
+          setHidden(r.hidden);
           setFetchedAt(r.fetchedAt);
           setSyncing(r.syncing);
           setError(r.error);
@@ -333,14 +345,14 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
       <div className="space-y-2">
         {stackBlocks(listTab === "mine" ? mine : toReview).map((block) =>
           block.length === 1 ? (
-            <PrRows key={prKey(block[0])} prs={block} onOpen={onOpen} />
+            <PrRows key={prKey(block[0])} prs={block} onOpen={onOpen} onHide={(p) => toggleHidden(p, true)} />
           ) : (
             <div key={prKey(block[0])} className="space-y-2 rounded-lg border border-primary/30 bg-primary/5 p-2">
               <p className="flex items-center gap-1.5 px-1 text-[11px] font-medium text-muted-foreground">
                 <Icon name="Layers" className="size-3.5" />
                 Stack of {block.length} — review in this order
               </p>
-              <PrRows prs={block} onOpen={onOpen} numbered />
+              <PrRows prs={block} onOpen={onOpen} numbered onHide={(p) => toggleHidden(p, true)} />
             </div>
           ),
         )}
@@ -354,17 +366,33 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
           <div className="mt-2 space-y-2 opacity-80">
             {stackBlocks(approved).map((block) =>
               block.length === 1 ? (
-                <PrRows key={prKey(block[0])} prs={block} onOpen={onOpen} />
+                <PrRows key={prKey(block[0])} prs={block} onOpen={onOpen} onHide={(p) => toggleHidden(p, true)} />
               ) : (
                 <div key={prKey(block[0])} className="space-y-2 rounded-lg border border-border p-2">
                   <p className="flex items-center gap-1.5 px-1 text-[11px] font-medium text-muted-foreground">
                     <Icon name="Layers" className="size-3.5" />
                     Stack of {block.length}
                   </p>
-                  <PrRows prs={block} onOpen={onOpen} numbered />
+                  <PrRows prs={block} onOpen={onOpen} numbered onHide={(p) => toggleHidden(p, true)} />
                 </div>
               ),
             )}
+          </div>
+        </details>
+      )}
+      {hiddenPrs.filter((p) => (listTab === "mine" ? p.role !== "reviewer" : p.role === "reviewer")).length > 0 && (
+        <details className="group">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 pt-2 text-xs font-medium text-muted-foreground">
+            <Icon name="ChevronRight" className="size-3 transition-transform group-open:rotate-90" />
+            Hidden ({hiddenPrs.filter((p) => (listTab === "mine" ? p.role !== "reviewer" : p.role === "reviewer")).length})
+          </summary>
+          <div className="mt-2 opacity-60">
+            <PrRows
+              prs={hiddenPrs.filter((p) => (listTab === "mine" ? p.role !== "reviewer" : p.role === "reviewer"))}
+              onOpen={onOpen}
+              onHide={(p) => toggleHidden(p, false)}
+              hideLabel="Unhide"
+            />
           </div>
         </details>
       )}
@@ -372,11 +400,24 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
   );
 }
 
-function PrRows({ prs, onOpen, numbered = false }: { prs: PrSummary[]; onOpen: (ref: PrRef) => void; numbered?: boolean }) {
+function PrRows({
+  prs,
+  onOpen,
+  numbered = false,
+  onHide,
+  hideLabel = "Hide",
+}: {
+  prs: PrSummary[];
+  onOpen: (ref: PrRef) => void;
+  numbered?: boolean;
+  /** Hide (or unhide) a PR from the list. */
+  onHide?: (pr: PrSummary) => void;
+  hideLabel?: string;
+}) {
   return (
       <ul className="space-y-2">
         {prs.map((pr, i) => (
-          <li key={prKey(pr)} className={cn(numbered && "flex items-start gap-2")}>
+          <li key={prKey(pr)} className="group/row flex items-start gap-2">
             {numbered && (
               <span className="mt-3 inline-flex size-5 shrink-0 items-center justify-center rounded-full bg-primary/15 text-[11px] font-semibold text-primary">
                 {i + 1}
@@ -420,6 +461,17 @@ function PrRows({ prs, onOpen, numbered = false }: { prs: PrSummary[]; onOpen: (
                 </div>
               </div>
             </button>
+            {onHide !== undefined && (
+              <button
+                type="button"
+                onClick={() => onHide(pr)}
+                title={`${hideLabel} ${prKey(pr)}`}
+                aria-label={`${hideLabel} ${prKey(pr)}`}
+                className="mt-2.5 shrink-0 rounded-md px-1.5 py-1 text-[11px] text-muted-foreground opacity-0 transition-opacity hover:bg-accent hover:text-foreground focus:opacity-100 group-hover/row:opacity-100"
+              >
+                {hideLabel}
+              </button>
+            )}
           </li>
         ))}
       </ul>
