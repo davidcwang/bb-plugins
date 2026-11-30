@@ -144,6 +144,8 @@ function checksChip(state: string | null): ReactNode {
 function myReviewChip(pr: PrSummary): ReactNode {
   if (pr.reviewRequested) return <Chip tone="accent">{pr.myReviewState === null ? "review requested" : "re-requested"}</Chip>;
   switch (pr.myReviewState) {
+    case "APPROVED":
+      return <Chip tone="good">you approved</Chip>;
     case "CHANGES_REQUESTED":
       return <Chip tone="bad">you requested changes</Chip>;
     case "COMMENTED":
@@ -248,7 +250,11 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
     window.localStorage.getItem("ghpr:listTab") === "review" ? "review" : "mine",
   );
   const mine = (prs ?? []).filter((p) => p.role !== "reviewer");
-  const toReview = (prs ?? []).filter((p) => p.role === "reviewer");
+  const reviewing = (prs ?? []).filter((p) => p.role === "reviewer");
+  // Approved and not re-requested: done for now, shown apart until merged.
+  const isDone = (p: PrSummary) => p.myReviewState === "APPROVED" && !p.reviewRequested;
+  const toReview = reviewing.filter((p) => !isDone(p));
+  const approved = reviewing.filter(isDone);
   const load = useCallback(
     (refresh: boolean) => {
       if (refresh) setSyncing(true);
@@ -339,6 +345,29 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
           ),
         )}
       </div>
+      {listTab === "review" && approved.length > 0 && (
+        <details className="group" open>
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 pt-2 text-xs font-medium text-muted-foreground">
+            <Icon name="ChevronRight" className="size-3 transition-transform group-open:rotate-90" />
+            Approved — not merged yet ({approved.length})
+          </summary>
+          <div className="mt-2 space-y-2 opacity-80">
+            {stackBlocks(approved).map((block) =>
+              block.length === 1 ? (
+                <PrRows key={prKey(block[0])} prs={block} onOpen={onOpen} />
+              ) : (
+                <div key={prKey(block[0])} className="space-y-2 rounded-lg border border-border p-2">
+                  <p className="flex items-center gap-1.5 px-1 text-[11px] font-medium text-muted-foreground">
+                    <Icon name="Layers" className="size-3.5" />
+                    Stack of {block.length}
+                  </p>
+                  <PrRows prs={block} onOpen={onOpen} numbered />
+                </div>
+              ),
+            )}
+          </div>
+        </details>
+      )}
     </div>
   );
 }

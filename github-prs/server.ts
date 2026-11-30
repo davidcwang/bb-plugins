@@ -403,8 +403,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
     keepUntilApproved: {
       type: "boolean",
-      label: "Keep reviewed PRs until approved",
-      description: "Keep open PRs you've reviewed in Needs review until your latest review is an approval (GitHub drops the review request once you submit any review).",
+      label: "Keep PRs you've reviewed",
+      description: "Keep open PRs you've reviewed in Needs review (GitHub drops the review request once you submit any review). Ones you've approved are shown separately until they merge or close.",
       default: true,
     },
     reviewInstructions: {
@@ -549,9 +549,9 @@ export default async function plugin(bb: BbPluginApi) {
     const seen = new Set(mine.map((p) => prKey(p)));
     const toReview = new Map<string, PrSummary>();
     for (const p of requested) toReview.set(prKey(p), { ...p, reviewRequested: true });
+    // Approved PRs stay listed (the panel shows them apart) until they merge or close.
     for (const p of reviewed) {
-      if (p.myReviewState === "APPROVED" || toReview.has(prKey(p))) continue;
-      toReview.set(prKey(p), p);
+      if (!toReview.has(prKey(p))) toReview.set(prKey(p), p);
     }
     const list = [...toReview.values()].filter((p) => !seen.has(prKey(p)));
     list.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
