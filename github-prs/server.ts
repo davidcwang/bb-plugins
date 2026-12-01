@@ -23,6 +23,9 @@ import {
   emptyItem,
   emptyReview,
   emptyWalkthrough,
+  emptyAnalysis,
+  analysisStateSchema,
+  type AnalysisState,
   commentTarget,
   describeTarget,
   type CodeLocation,
@@ -130,6 +133,7 @@ export const rpcContract = defineRpcContract({
   },
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
   finding_locate: { input: prRefSchema, output: reviewStateSchema },
+  comments_analyze: { input: prRefSchema, output: analysisStateSchema },
   file_at_head: {
     input: z.object({ ref: prRefSchema, path: z.string().min(1) }),
     output: z.object({ content: z.string().nullable(), error: z.string().nullable() }),
@@ -163,6 +167,7 @@ interface PrState {
   items: Record<string, ItemState>;
   review?: ReviewState;
   walkthrough?: Walkthrough;
+  analysis?: AnalysisState;
 }
 
 function describe(cause: unknown): string {
@@ -448,6 +453,15 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(CHANGED, { key: prKey(ref), kind: "state" });
     return result;
   }
+  async function mutateAnalysis<T>(ref: PrRef, fn: (a: AnalysisState) => T): Promise<T> {
+    const state = await readState(ref);
+    const analysis = state.analysis ?? emptyAnalysis();
+    const result = fn(analysis);
+    state.analysis = analysis;
+    await bb.storage.kv.set(stateKey(ref), state);
+    bb.realtime.publish(CHANGED, { key: prKey(ref), kind: "state" });
+    return result;
+  }
   async function mutateWalkthrough<T>(ref: PrRef, fn: (w: Walkthrough) => T): Promise<T> {
     const state = await readState(ref);
     const walkthrough = state.walkthrough ?? emptyWalkthrough();
@@ -714,6 +728,7 @@ export default async function plugin(bb: BbPluginApi) {
       items: state.items,
       review: state.review ?? emptyReview(),
       walkthrough: state.walkthrough ?? emptyWalkthrough(),
+      analysis: state.analysis ?? emptyAnalysis(),
       checkout,
       worktree: await readWorktree(ref),
       fetchedAt: new Date().toISOString(),
@@ -909,6 +924,7 @@ export default async function plugin(bb: BbPluginApi) {
         items: state.items,
         review: state.review ?? emptyReview(),
         walkthrough: state.walkthrough ?? emptyWalkthrough(),
+        analysis: state.analysis ?? emptyAnalysis(),
       };
     }
     const detail = await fetchDetail(ref);
@@ -1263,6 +1279,60 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /** Fill in "where to look" locations for findings that have none (rounds from before refs existed). */
+  /** Review comments others left: unresolved review threads plus top-level comments not by the PR author. */
+  function commentItems(detail: PrDetail): Array<{ item: string; text: string }> {
+    const out: Array<{ item: string; text: string }> = [];
+    for (const t of detail.threads) {
+      if (t.isResolved) continue;
+      out.push({ item: t.id, text: threadContextText(detail, t.id) });
+    }
+    for (const c of detail.issueComments) {
+      if (c.author === detail.author) continue;
+      out.push({ item: `ic:${c.id}`, text: threadContextText(detail, `ic:${c.id}`) });
+    }
+    return out;
+  }
+
+  /** Rank and explain the review comments on a PR, with the code locations each one is about. */
+  async function startAnalysis(ref: PrRef): Promise<AnalysisState> {
+    const detail = await getDetail(ref);
+    if (detail.analysis.status === "running") return detail.analysis;
+    const items = commentItems(detail);
+    if (items.length === 0) return detail.analysis;
+    const key = prKey(ref);
+    const worktree = await ensureWorktree(ref, detail.summary);
+    const list = items.map((x) => `### item ${JSON.stringify(x.item)}\n${x.text.slice(0, 4000)}`).join("\n\n");
+    const prompt = [
+      `Analyze the review comments on GitHub PR ${key} for its author, so they can work through them in priority order.`,
+      prContextText(detail, worktree),
+      `Comments:\n\n${list}`,
+      `For EVERY item, read the code it is about and give:
+- priority — how much it matters if left as is: "critical" = data loss/corruption, security, crash or outage on a common path, broken deploy/migration; "high" = wrong behavior on a realistic path, resource leak, broken API contract; "medium" = edge-case misbehavior, missing handling on an unlikely path, maintainability that will bite; "low" = nits and style.
+- severity (the kind): "bug" (the reviewer reports a defect), "question" (they ask or want justification), "nit".
+- verdict: "agree" (reviewer is right), "partly", or "disagree" (the code is fine as is) — judged against the actual code.
+- title: one line saying what the reviewer wants, in plain words.
+- explanation: 2–6 sentences of markdown for the author: what is being asked, whether the reviewer is right and why (cite the code), and what to do about it.
+- refs: 1–5 code locations { path, startLine, endLine, note } with line numbers in the file AS OF THE PR HEAD — the exact lines the comment is about first, then the related context needed to judge it. Keep ranges tight (1–15 lines); "note" is a one-or-two-sentence inline annotation of what to see there.`,
+      `Publish all items with ONE ghpr_set_assessments call, reply here with one line, and stop. Never edit files or post to GitHub.`,
+    ].join("\n\n");
+    await mutateAnalysis(ref, (a) => {
+      a.status = "running";
+      a.error = null;
+      a.finishedAt = null;
+    });
+    try {
+      const threadId = await spawnWorker(`Analyze comments: ${key}`, prompt, { ghprKind: "assess", ghprPr: key });
+      await mutateAnalysis(ref, (a) => void (a.threadId = threadId));
+    } catch (cause) {
+      await mutateAnalysis(ref, (a) => {
+        a.status = "failed";
+        a.error = describe(cause);
+      });
+      throw cause;
+    }
+    return (await readState(ref)).analysis ?? emptyAnalysis();
+  }
+
   async function startLocate(ref: PrRef): Promise<ReviewState> {
     const detail = await getDetail(ref);
     const key = prKey(ref);
@@ -1660,6 +1730,60 @@ export default async function plugin(bb: BbPluginApi) {
     note: z.string().min(1).max(2000),
   });
   bb.agents.registerTool({
+    name: "ghpr_set_assessments",
+    description: "Publish the priority, kind, verdict, explanation, and code locations for each review comment on the PR this thread is analyzing.",
+    presentation: { label: { pending: "Ranking review comments", completed: "Ranked review comments" } },
+    parameters: z.object({
+      items: z
+        .array(
+          z.object({
+            item: z.string(),
+            priority: z.enum(PRIORITIES),
+            severity: z.enum(SEVERITIES),
+            verdict: z.enum(["agree", "partly", "disagree"]),
+            title: z.string().min(1).max(200),
+            explanation: z.string().min(1).max(8000),
+            refs: z.array(refInput).max(6).default([]),
+          }),
+        )
+        .min(1)
+        .max(60),
+    }),
+    async execute({ items }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        for (const it of items) {
+          await mutateItem(ref, it.item, (x) => {
+            x.assessment = {
+              priority: it.priority,
+              severity: it.severity,
+              verdict: it.verdict,
+              title: it.title,
+              explanation: it.explanation,
+              refs: it.refs.map((r) => ({ ...r, endLine: Math.max(r.endLine, r.startLine) })),
+            };
+          });
+        }
+        await mutateAnalysis(ref, (a) => {
+          a.status = "done";
+          a.finishedAt = new Date().toISOString();
+          a.error = null;
+        });
+        const { autoDiscuss } = await settings.get();
+        if (autoDiscuss) {
+          const ordered = [...items].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+          enqueueDiscussions(ref, ordered.map((x) => x.item));
+        }
+        return `Ranked ${items.length} comment(s) in the PR panel.`;
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
     name: "ghpr_set_finding_refs",
     description: "Set the 'where to look' code locations for review findings on the PR this thread is working on.",
     presentation: { label: { pending: "Locating related code", completed: "Located related code" } },
@@ -1772,6 +1896,14 @@ export default async function plugin(bb: BbPluginApi) {
           "You are a read-only PR review worker. Report findings only with one ghpr_report_findings call; never edit files, never run git write commands, never post to GitHub. The reviewer triages everything in the PR panel.",
       };
     }
+    if (kind === "assess") {
+      return {
+        tools: ["ghpr_set_assessments"],
+        skills: [],
+        instructions:
+          "You are a read-only worker ranking the review comments on a PR for its author. Publish with one ghpr_set_assessments call; never edit files or post to GitHub.",
+      };
+    }
     if (kind === "locate") {
       return {
         tools: ["ghpr_set_finding_refs"],
@@ -1812,6 +1944,16 @@ export default async function plugin(bb: BbPluginApi) {
           r.status = "failed";
           r.error = "The review worker finished without reporting findings. Run it again.";
           r.finishedAt = new Date().toISOString();
+        });
+      }
+      return;
+    }
+    if (kind === "assess") {
+      const analysis = (await readState(ref)).analysis;
+      if (analysis?.status === "running" && analysis.threadId === threadId) {
+        await mutateAnalysis(ref, (a) => {
+          a.status = "failed";
+          a.error = "The analysis worker finished without publishing. Run it again.";
         });
       }
       return;
@@ -1979,6 +2121,7 @@ export default async function plugin(bb: BbPluginApi) {
     finding_post: ({ ref, findingId, body, target }) => postFinding(ref, findingId, body, target),
     walkthrough_start: (ref) => startWalkthrough(ref),
     finding_locate: (ref) => startLocate(ref),
+    comments_analyze: (ref) => startAnalysis(ref),
     file_at_head: ({ ref, path }) => fileAtHead(ref, path),
     files_at_head: async ({ ref, paths }) => ({ files: await filesAtHead(ref, paths) }),
     pr_hide: async ({ ref, hidden }) => ({ hidden: await setHidden(ref, hidden) }),
@@ -2060,6 +2203,14 @@ export default async function plugin(bb: BbPluginApi) {
             const show = input.options.show === true;
             await setHidden(ref, !show);
             return { exitCode: 0, stdout: `${show ? "Unhid" : "Hid"} ${prKey(ref)}.\n` };
+          },
+        }),
+        analyze: cliCommand({
+          summary: "Rank and explain the review comments on one of your PRs (Comments tab)",
+          positionals: [{ name: "pr", description: "owner/repo#number", required: true }],
+          async run(input) {
+            const a = await startAnalysis(parseKey(input.positionals.pr));
+            return { exitCode: 0, stdout: `Analysis ${a.status} (worker thread ${a.threadId ?? "?"}).\n` };
           },
         }),
         locate: cliCommand({

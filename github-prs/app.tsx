@@ -29,6 +29,7 @@ import {
   prKey,
   type Finding,
   type FindingRef,
+  type Assessment,
   commentTarget,
   describeTarget,
   type IssueComment,
@@ -623,6 +624,7 @@ function ItemWorkbench({
   onChanged,
   onError,
   onDiscuss,
+  discussButton,
 }: {
   rpc: Rpc;
   refObj: PrRef;
@@ -637,6 +639,8 @@ function ItemWorkbench({
   onError: (message: string) => void;
   /** Opens this comment's discussion pane (e.g. to revise the proposed fix). */
   onDiscuss?: () => void;
+  /** Shows a Discuss button at the start of the action row, as on finding cards. */
+  discussButton?: { busy: boolean; active: boolean; started: boolean };
 }) {
   const [text, setText] = useState(state.draft ?? "");
   const [guidance, setGuidance] = useState("");
@@ -707,6 +711,20 @@ function ItemWorkbench({
         />
       )}
       <div className="flex flex-wrap items-center gap-2">
+        {discussButton !== undefined && onDiscuss !== undefined && (
+          <Button
+            variant={discussButton.active ? "secondary" : "outline"}
+            size="sm"
+            disabled={discussButton.busy}
+            onClick={onDiscuss}
+          >
+            <Icon
+              name={discussButton.busy ? "Loader" : "MessagesSquare"}
+              className={cn("size-3.5", discussButton.busy && "animate-spin")}
+            />
+            {discussButton.started ? "Resume discussion" : "Discuss"}
+          </Button>
+        )}
         <Button
           variant="outline"
           size="sm"
@@ -850,133 +868,6 @@ function CommentBody({ author: who, createdAt, body, children }: { author: strin
       </div>
       <Markdown content={body} className="text-sm" />
       {children}
-    </div>
-  );
-}
-
-// ------------------------------------------------------ review thread card
-
-function ThreadCard({
-  rpc,
-  refObj,
-  thread,
-  state,
-  canFix,
-  onChanged,
-  onError,
-  onDiscuss,
-  discussBusy,
-  discussActive,
-}: {
-  rpc: Rpc;
-  refObj: PrRef;
-  thread: ReviewThread;
-  state: ItemState;
-  canFix: boolean;
-  onChanged: () => void;
-  onError: (message: string) => void;
-  onDiscuss: (item: string, label: string) => void;
-  discussBusy: boolean;
-  discussActive: boolean;
-}) {
-  const [open, setOpen] = useState(!thread.isResolved);
-  const [reactBusy, setReactBusy] = useState(false);
-  const first = thread.comments[0];
-  const toggleReaction = (commentId: number) => (content: Reaction, on: boolean) => {
-    setReactBusy(true);
-    rpc
-      .call("react", { ref: refObj, commentId, kind: "review", content, on })
-      .then(onChanged)
-      .catch((cause) => onError(describe(cause)))
-      .finally(() => setReactBusy(false));
-  };
-  return (
-    <div className={cn("rounded-lg border bg-card", thread.isResolved ? "border-border opacity-70" : "border-border")}>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        className="flex w-full items-center gap-2 px-3 py-2 text-left"
-      >
-        <Icon name={open ? "ChevronDown" : "ChevronRight"} className="size-3.5 shrink-0 text-muted-foreground" />
-        <span className="min-w-0 flex-1 truncate font-mono text-xs">
-          {thread.path}
-          {thread.line !== null && <span className="text-muted-foreground">:{thread.line}</span>}
-        </span>
-        {state.triage !== "pending" && (
-          <Chip tone={state.triage === "address" ? "accent" : state.triage === "done" ? "good" : "muted"}>
-            {TRIAGE_LABEL[state.triage]}
-          </Chip>
-        )}
-        {thread.isOutdated && <Chip tone="warn">outdated</Chip>}
-        {thread.isResolved ? <Chip tone="good">resolved</Chip> : <Chip>{thread.comments.length}</Chip>}
-      </button>
-      {open && (
-        <div className="space-y-3 border-t border-border px-3 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <TriageControl
-              value={state.triage}
-              onChange={(t) => {
-                rpc.call("triage_set", { ref: refObj, item: thread.id, triage: t }).then(onChanged, (c) => onError(describe(c)));
-              }}
-            />
-            <div className="flex items-center gap-2">
-              {first !== undefined && (
-                <UrlLink href={first.url} className="text-xs text-muted-foreground hover:text-foreground">
-                  <Icon name="ExternalLink" className="inline size-3" /> GitHub
-                </UrlLink>
-              )}
-              <Button
-                variant={discussActive ? "secondary" : "ghost"}
-                size="sm"
-                className="h-6 text-xs"
-                disabled={discussBusy}
-                onClick={() =>
-                  onDiscuss(thread.id, `${thread.path}${thread.line === null ? "" : `:${thread.line}`}`)
-                }
-              >
-                <Icon name={discussBusy ? "Loader" : "MessagesSquare"} className={cn("size-3", discussBusy && "animate-spin")} />
-                {state.discussThreadId !== null ? "Resume discussion" : "Discuss"}
-              </Button>
-              <Button
-                variant="ghost"
-                size="sm"
-                className="h-6 text-xs text-muted-foreground"
-                onClick={() => {
-                  rpc
-                    .call("thread_resolve", { ref: refObj, threadId: thread.id, resolved: !thread.isResolved })
-                    .then(onChanged, (c) => onError(describe(c)));
-                }}
-              >
-                {thread.isResolved ? "Unresolve" : "Resolve"}
-              </Button>
-            </div>
-          </div>
-          {thread.diffHunk !== "" && (
-            <div className="overflow-hidden rounded-md border border-border">
-              <Diff patch={thread.diffHunk} path={thread.path} />
-            </div>
-          )}
-          <div className="space-y-3">
-            {thread.comments.map((c) => (
-              <CommentBody key={c.id} author={c.author} createdAt={c.createdAt} body={c.body}>
-                <ReactionBar groups={c.reactions} busy={reactBusy} onToggle={toggleReaction(c.id)} />
-              </CommentBody>
-            ))}
-          </div>
-          <ItemWorkbench
-            rpc={rpc}
-            refObj={refObj}
-            item={thread.id}
-            state={state}
-            replyTo={first?.id ?? null}
-            resolveId={thread.isResolved ? null : thread.id}
-            canFix={canFix}
-            onChanged={onChanged}
-            onError={onError}
-            onDiscuss={() => onDiscuss(thread.id, `${thread.path}${thread.line === null ? "" : `:${thread.line}`}`)}
-          />
-        </div>
-      )}
     </div>
   );
 }
@@ -1260,32 +1151,33 @@ function FileContext({
 function FindingContext({
   rpc,
   refObj,
-  finding,
+  id,
+  refs,
   files,
-  locating,
-  onLocate,
+  missing,
 }: {
   rpc: Rpc;
   refObj: PrRef;
-  finding: Finding;
+  /** Stable id of the finding or comment, for remembering the selected location. */
+  id: string;
+  refs: FindingRef[];
   files: PrFile[];
-  locating: boolean;
-  onLocate: () => void;
+  /** Shown when only the flagged line is known: a hint plus a way to find related code. */
+  missing: { hint: string; busy: boolean; busyLabel: string; actionLabel: string; onAction: () => void } | null;
 }) {
-  const refs = refsOf(finding);
-  const [index, setIndex] = useRemembered<number>(`ghpr:${prKey(refObj)}:loc:${finding.id}`, 0);
+  const [index, setIndex] = useRemembered<number>(`ghpr:${prKey(refObj)}:loc:${id}`, 0);
   const active = refs[Math.min(index, refs.length - 1)];
   const patch = files.find((f) => f.path === active.path)?.patch ?? null;
   return (
     <div className="flex overflow-hidden rounded-md border border-border">
       <div className="w-60 shrink-0 space-y-0.5 overflow-y-auto border-r border-border bg-card py-1.5">
         <div className="px-3 pb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Where to look</div>
-        {finding.refs.length === 0 && (
+        {missing !== null && (
           <div className="mx-2 mb-1.5 space-y-1.5 rounded-md border border-dashed border-border p-2 text-[11px] text-muted-foreground">
-            <p>Only the flagged line is known for this finding — it predates related-code locations.</p>
-            <Button variant="outline" size="sm" className="h-7 w-full text-xs" disabled={locating} onClick={onLocate}>
-              <Icon name={locating ? "Loader" : "Search"} className={cn("size-3.5", locating && "animate-spin")} />
-              {locating ? "Finding related code…" : "Find related code"}
+            <p>{missing.hint}</p>
+            <Button variant="outline" size="sm" className="h-7 w-full text-xs" disabled={missing.busy} onClick={missing.onAction}>
+              <Icon name={missing.busy ? "Loader" : "Search"} className={cn("size-3.5", missing.busy && "animate-spin")} />
+              {missing.busy ? missing.busyLabel : missing.actionLabel}
             </Button>
           </div>
         )}
@@ -1542,7 +1434,24 @@ function FindingCard({
           )}
           {postedWhere !== null && <p className="text-[11px] text-green-600 dark:text-green-400">Posted {postedWhere}.</p>}
           <Markdown content={finding.body} className="text-sm" />
-          <FindingContext rpc={rpc} refObj={refObj} finding={finding} files={files} locating={locating} onLocate={onLocate} />
+          <FindingContext
+            rpc={rpc}
+            refObj={refObj}
+            id={finding.id}
+            refs={refsOf(finding)}
+            files={files}
+            missing={
+              finding.refs.length === 0
+                ? {
+                    hint: "Only the flagged line is known for this finding — it predates related-code locations.",
+                    busy: locating,
+                    busyLabel: "Finding related code…",
+                    actionLabel: "Find related code",
+                    onAction: onLocate,
+                  }
+                : null
+            }
+          />
           {finding.status !== "posted" && (
             <>
               <Textarea
@@ -1647,7 +1556,6 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
   const [tab, setTab] = useRemembered<Tab>(`ghpr:${prKey(refObj)}:tab`, "comments");
   const tabWasSaved = useRef(window.localStorage.getItem(`ghpr:${prKey(refObj)}:tab`) !== null);
   const [syncing, setSyncing] = useState(false);
-  const [showResolved, setShowResolved] = useState(false);
   const [discuss, setDiscussState] = useState<{ item: string; threadId: string; label: string } | null>(null);
   const [savedDiscuss, setSavedDiscuss] = useRemembered<{ item: string; label: string } | null>(
     `ghpr:${prKey(refObj)}:discuss`,
@@ -1662,6 +1570,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
   );
   const [discussBusy, setDiscussBusy] = useState<string | null>(null);
   const [selectedFinding, setSelectedFindingState] = useRemembered<string | null>(`ghpr:${prKey(refObj)}:finding`, null);
+  const [selectedComment, setSelectedCommentState] = useRemembered<string | null>(`ghpr:${prKey(refObj)}:comment`, null);
   const splitRef = useRef<HTMLDivElement | null>(null);
   const [paneWidth, setPaneWidth] = useState<number>(() => {
     const saved = Number(window.localStorage.getItem("ghpr:paneWidth"));
@@ -1701,6 +1610,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
         .then(({ threadId }) => {
           setDiscuss({ item, threadId, label });
           if (item.startsWith("f:")) setSelectedFindingState(item.slice(2));
+          else setSelectedCommentState(item);
         })
         .catch((cause) => setError(describe(cause)))
         .finally(() => setDiscussBusy(null));
@@ -1720,6 +1630,20 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
       }
     },
     [detail, discuss, setDiscuss, setSelectedFindingState],
+  );
+
+  // Same for review comments on your PR.
+  const selectComment = useCallback(
+    (item: string) => {
+      setSelectedCommentState(item);
+      const threadId = detail?.items[item]?.discussThreadId ?? null;
+      if (discuss !== null && discuss.item !== item && threadId !== null) {
+        const t = detail?.threads.find((x) => x.id === item);
+        const label = t !== undefined ? `${t.path}${t.line === null ? "" : `:${t.line}`}` : "PR comment";
+        setDiscuss({ item, threadId, label });
+      }
+    },
+    [detail, discuss, setDiscuss, setSelectedCommentState],
   );
 
   // Reopen the discussion that was open when you last left this PR.
@@ -1792,10 +1716,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
     }
   }, [detail]);
 
-  const threads = useMemo(() => {
-    const all = detail?.threads ?? [];
-    return showResolved ? all : all.filter((t) => !t.isResolved);
-  }, [detail, showResolved]);
+  const commentList = useMemo(() => (detail === null ? [] : commentEntries(detail)), [detail]);
 
   /** Every discussable comment, for the pane's thread-switcher dropdown. */
   const discussTargets = useMemo(() => {
@@ -1804,22 +1725,30 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
       return text.length > 48 ? `${text.slice(0, 47)}…` : text;
     };
     const mark = (id: string) => (detail?.items[id]?.discussThreadId ? "● " : "");
-    const fromThreads = (detail?.threads ?? []).map((t) => {
-      const label = `${t.path}${t.line === null ? "" : `:${t.line}`}`;
-      const first = t.comments[0];
-      return {
-        item: t.id,
-        label,
+    // Same numbering, order, and priority as the Comments tab's dropdown.
+    const sortedComments = sortComments(commentList);
+    const commentOption = (e: CommentEntry, n: number) => {
+      const a = e.state.assessment;
+      return `${mark(e.item)}#${n} ${a === null ? "" : `${a.priority.toUpperCase()} ${a.severity} · `}${commentWhere(e)}${e.resolved ? " (resolved)" : ""} — ${short(commentTitle(e))}`;
+    };
+    const fromThreads = sortedComments
+      .map((e, i) => ({ e, n: i + 1 }))
+      .filter(({ e }) => e.thread !== null)
+      .map(({ e, n }) => ({
+        item: e.item,
+        label: `${e.path ?? ""}${e.line === null ? "" : `:${e.line}`}`,
         group: "thread" as const,
-        option: `${mark(t.id)}${label}${t.isResolved ? " (resolved)" : ""} — ${first?.author ?? "?"}: ${short(first?.body ?? "")}`,
-      };
-    });
-    const fromComments = (detail?.issueComments ?? []).map((c) => ({
-      item: `ic:${c.id}`,
-      label: `${c.author}'s comment`,
-      group: "comment" as const,
-      option: `${mark(`ic:${c.id}`)}${c.author}: ${short(c.body)}`,
-    }));
+        option: commentOption(e, n),
+      }));
+    const fromComments = sortedComments
+      .map((e, i) => ({ e, n: i + 1 }))
+      .filter(({ e }) => e.thread === null)
+      .map(({ e, n }) => ({
+        item: e.item,
+        label: `${e.author}'s comment`,
+        group: "comment" as const,
+        option: commentOption(e, n),
+      }));
     // Same numbering and order as the Review tab's dropdown.
     const ordered = sortFindings(detail?.review.findings ?? []);
     const fromFindings = ordered
@@ -1832,7 +1761,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
         option: `${mark(`f:${f.id}`)}#${n} ${f.priority.toUpperCase()} ${f.severity}${f.confidence === "plausible" ? " (unverified)" : ""} · ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`} — ${short(f.title)}`,
       }));
     return [...fromThreads, ...fromComments, ...fromFindings];
-  }, [detail]);
+  }, [detail, commentList]);
 
   if (detail === null) {
     return (
@@ -2145,35 +2074,68 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
 
       {tab === "comments" && (
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border bg-card px-3 py-2.5">
             <p className="text-xs text-muted-foreground">
               {unresolvedCount} unresolved thread{unresolvedCount === 1 ? "" : "s"}
               {detail.threads.length - unresolvedCount > 0 && ` · ${detail.threads.length - unresolvedCount} resolved`}
+              {detail.analysis.status === "running"
+                ? " · analyzing…"
+                : detail.analysis.status === "failed"
+                  ? " · analysis failed"
+                  : detail.analysis.finishedAt !== null
+                    ? ` · analyzed ${ago(detail.analysis.finishedAt)}`
+                    : ""}
             </p>
-            <Button variant="ghost" size="sm" className="h-6 text-xs text-muted-foreground" onClick={() => setShowResolved((s2) => !s2)}>
-              {showResolved ? "Hide resolved" : "Show resolved"}
+            <div className="flex-1" />
+            <WorkerModelControl />
+            <Button
+              className="shrink-0"
+              variant="outline"
+              size="sm"
+              disabled={detail.analysis.status === "running"}
+              onClick={() => {
+                rpc.call("comments_analyze", refObj).then(load, (c) => onError(describe(c)));
+              }}
+            >
+              <Icon
+                name={detail.analysis.status === "running" ? "Loader" : "Bot"}
+                className={cn("size-3.5", detail.analysis.status === "running" && "animate-spin")}
+              />
+              {detail.analysis.finishedAt === null ? "Analyze comments" : "Re-analyze"}
             </Button>
           </div>
-          {threads.length === 0 ? (
+          {detail.analysis.error !== null && (
+            <p className="rounded-md border border-destructive/40 px-3 py-2 text-xs text-destructive">{detail.analysis.error}</p>
+          )}
+          {commentList.length === 0 ? (
             <div className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
-              No {showResolved ? "" : "unresolved "}review threads.
+              No review comments yet.
             </div>
           ) : (
-            threads.map((t) => (
-              <ThreadCard
-                key={t.id}
-                rpc={rpc}
-                refObj={refObj}
-                thread={t}
-                state={item(t.id)}
-                canFix={canFix}
-                onChanged={load}
-                onError={onError}
-                onDiscuss={openDiscuss}
-                discussBusy={discussBusy === t.id}
-                discussActive={discuss?.item === t.id}
-              />
-            ))
+            <CommentPager
+              entries={commentList}
+              selectedItem={selectedComment}
+              setSelectedItem={selectComment}
+              render={(e) => (
+                <CommentCard
+                  key={e.item}
+                  rpc={rpc}
+                  refObj={refObj}
+                  entry={e}
+                  files={detail.files}
+                  canFix={canFix}
+                  analyzing={detail.analysis.status === "running"}
+                  onAnalyze={() => {
+                    rpc.call("comments_analyze", refObj).then(load, (c) => onError(describe(c)));
+                  }}
+                  onChanged={load}
+                  onError={onError}
+                  onDiscuss={openDiscuss}
+                  discussBusy={discussBusy === e.item}
+                  discussActive={discuss?.item === e.item}
+                />
+              )}
+            />
           )}
         </div>
       )}
@@ -2307,6 +2269,289 @@ function WorkerModelControl() {
           use default
         </button>
       )}
+    </div>
+  );
+}
+
+// ------------------------------------------------- comments on your PR
+
+/** One review comment others left: an inline review thread, or a top-level PR comment. */
+interface CommentEntry {
+  item: string;
+  thread: ReviewThread | null;
+  comment: IssueComment | null;
+  state: ItemState;
+  resolved: boolean;
+  author: string;
+  firstBody: string;
+  path: string | null;
+  line: number | null;
+}
+
+function commentEntries(detail: PrDetail): CommentEntry[] {
+  const item = (id: string) => detail.items[id] ?? emptyItem();
+  const out: CommentEntry[] = detail.threads.map((t) => ({
+    item: t.id,
+    thread: t,
+    comment: null,
+    state: item(t.id),
+    resolved: t.isResolved,
+    author: t.comments[0]?.author ?? "?",
+    firstBody: t.comments[0]?.body ?? "",
+    path: t.path,
+    line: t.line,
+  }));
+  for (const c of detail.issueComments) {
+    if (c.author === detail.author) continue;
+    out.push({
+      item: `ic:${c.id}`,
+      thread: null,
+      comment: c,
+      state: item(`ic:${c.id}`),
+      resolved: false,
+      author: c.author,
+      firstBody: c.body,
+      path: null,
+      line: null,
+    });
+  }
+  return out;
+}
+
+/** Open first; analyzed ones by priority (critical → low), then not-yet-analyzed; then by file. */
+function sortComments(entries: CommentEntry[]): CommentEntry[] {
+  const rank = (e: CommentEntry) => (e.state.assessment === null ? 4 : PRIORITY_RANK[e.state.assessment.priority]);
+  return entries
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(a.resolved) - Number(b.resolved) ||
+        rank(a) - rank(b) ||
+        (a.path ?? "~").localeCompare(b.path ?? "~") ||
+        (a.line ?? 0) - (b.line ?? 0),
+    );
+}
+
+function commentTitle(e: CommentEntry): string {
+  if (e.state.assessment !== null) return e.state.assessment.title;
+  const text = e.firstBody.replace(/\s+/g, " ").trim();
+  return text.length > 90 ? `${text.slice(0, 89)}…` : text || "(no text)";
+}
+
+function commentWhere(e: CommentEntry): string {
+  return e.path === null ? "PR comment" : `${e.path.split("/").pop()}${e.line === null ? "" : `:${e.line}`}`;
+}
+
+const VERDICT_LABEL: Record<Assessment["verdict"], { text: string; tone: "good" | "warn" | "muted" }> = {
+  agree: { text: "reviewer is right", tone: "good" },
+  partly: { text: "partly right", tone: "warn" },
+  disagree: { text: "can push back", tone: "muted" },
+};
+
+function CommentPager({
+  entries,
+  selectedItem,
+  setSelectedItem,
+  render,
+}: {
+  entries: CommentEntry[];
+  selectedItem: string | null;
+  setSelectedItem: (item: string) => void;
+  render: (e: CommentEntry, n: number) => ReactNode;
+}) {
+  const sorted = useMemo(() => sortComments(entries), [entries]);
+  const selected = sorted.find((e) => e.item === selectedItem) ?? sorted[0];
+  const index = sorted.findIndex((e) => e.item === selected?.item);
+  if (selected === undefined) return null;
+  const label = (e: CommentEntry, n: number) =>
+    `#${n} ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author})`;
+  const groups: Array<[string, CommentEntry[]]> = [
+    ["Open", sorted.filter((e) => !e.resolved)],
+    ["Resolved", sorted.filter((e) => e.resolved)],
+  ];
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2">
+        <select
+          value={selected.item}
+          onChange={(e) => setSelectedItem(e.target.value)}
+          aria-label="Select a comment"
+          className="h-8 min-w-0 flex-1 truncate rounded-md border border-border bg-background px-2 text-sm outline-none focus:border-primary/50"
+        >
+          {groups
+            .filter(([, list]) => list.length > 0)
+            .map(([name, list]) => (
+              <optgroup key={name} label={`${name} (${list.length})`}>
+                {list.map((e) => (
+                  <option key={e.item} value={e.item}>
+                    {label(e, sorted.indexOf(e) + 1)}
+                  </option>
+                ))}
+              </optgroup>
+            ))}
+        </select>
+        <Button variant="outline" size="sm" disabled={index <= 0} onClick={() => setSelectedItem(sorted[index - 1].item)} aria-label="Previous comment">
+          <Icon name="ChevronLeft" className="size-3.5" />
+        </Button>
+        <span className="text-xs text-muted-foreground">
+          {index + 1}/{sorted.length}
+        </span>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={index >= sorted.length - 1}
+          onClick={() => setSelectedItem(sorted[index + 1].item)}
+          aria-label="Next comment"
+        >
+          <Icon name="ChevronRight" className="size-3.5" />
+        </Button>
+      </div>
+      {render(selected, index + 1)}
+    </div>
+  );
+}
+
+/** A review comment on your PR, laid out like a review finding. */
+function CommentCard({
+  rpc,
+  refObj,
+  entry,
+  files,
+  canFix,
+  analyzing,
+  onAnalyze,
+  onChanged,
+  onError,
+  onDiscuss,
+  discussBusy,
+  discussActive,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  entry: CommentEntry;
+  files: PrFile[];
+  canFix: boolean;
+  analyzing: boolean;
+  onAnalyze: () => void;
+  onChanged: () => void;
+  onError: (message: string) => void;
+  onDiscuss: (item: string, label: string) => void;
+  discussBusy: boolean;
+  discussActive: boolean;
+}) {
+  const [reactBusy, setReactBusy] = useState(false);
+  const a = entry.state.assessment;
+  const t = entry.thread;
+  const comments = t !== null ? t.comments : entry.comment !== null ? [entry.comment] : [];
+  const refs: FindingRef[] =
+    a !== null && a.refs.length > 0
+      ? a.refs
+      : entry.path !== null
+        ? [{ path: entry.path, startLine: entry.line ?? 1, endLine: entry.line ?? 1, note: commentTitle(entry) }]
+        : [];
+  const react = (commentId: number) => (content: Reaction, on: boolean) => {
+    setReactBusy(true);
+    rpc
+      .call("react", { ref: refObj, commentId, kind: t !== null ? "review" : "issue", content, on })
+      .then(onChanged)
+      .catch((cause) => onError(describe(cause)))
+      .finally(() => setReactBusy(false));
+  };
+  const first = comments[0];
+  return (
+    <div className={cn("rounded-lg border border-border bg-card", entry.resolved && "opacity-70")}>
+      <div className="flex w-full flex-wrap items-center gap-2 px-3 py-2">
+        {a !== null && <PriorityChip priority={a.priority} />}
+        {a !== null && <Chip tone={SEVERITY_TONE[a.severity] ?? "muted"}>{a.severity}</Chip>}
+        {a !== null && <Chip tone={VERDICT_LABEL[a.verdict].tone}>{VERDICT_LABEL[a.verdict].text}</Chip>}
+        <span className="min-w-0 flex-1 truncate text-xs">
+          <span className="font-medium">{commentTitle(entry)}</span>
+          <span className="ml-2 font-mono text-muted-foreground">
+            {entry.path === null ? "PR comment" : `${entry.path}${entry.line === null ? "" : `:${entry.line}`}`}
+          </span>
+        </span>
+        {t?.isOutdated === true && <Chip tone="warn">outdated</Chip>}
+        {entry.resolved && <Chip tone="good">resolved</Chip>}
+      </div>
+      <div className="space-y-2 border-t border-border px-3 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <TriageControl
+            value={entry.state.triage}
+            onChange={(v) => {
+              rpc.call("triage_set", { ref: refObj, item: entry.item, triage: v }).then(onChanged, (c) => onError(describe(c)));
+            }}
+          />
+          <div className="flex items-center gap-2">
+            {first !== undefined && (
+              <UrlLink href={first.url} className="text-xs text-muted-foreground hover:text-foreground">
+                <Icon name="ExternalLink" className="inline size-3" /> GitHub
+              </UrlLink>
+            )}
+            {t !== null && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-6 text-xs text-muted-foreground"
+                onClick={() => {
+                  rpc.call("thread_resolve", { ref: refObj, threadId: t.id, resolved: !t.isResolved }).then(onChanged, (c) => onError(describe(c)));
+                }}
+              >
+                {t.isResolved ? "Unresolve" : "Resolve"}
+              </Button>
+            )}
+          </div>
+        </div>
+        {a !== null ? (
+          <Markdown content={a.explanation} className="text-sm" />
+        ) : (
+          <p className="text-xs text-muted-foreground">
+            Not analyzed yet — {analyzing ? "analysis is running…" : "Analyze comments ranks it and explains what's being asked."}
+          </p>
+        )}
+        {refs.length > 0 && (
+          <FindingContext
+            rpc={rpc}
+            refObj={refObj}
+            id={entry.item}
+            refs={refs}
+            files={files}
+            missing={
+              a === null
+                ? {
+                    hint: "Only the commented line is known until the comments are analyzed.",
+                    busy: analyzing,
+                    busyLabel: "Analyzing comments…",
+                    actionLabel: "Analyze comments",
+                    onAction: onAnalyze,
+                  }
+                : null
+            }
+          />
+        )}
+        <div className="space-y-3 rounded-md border border-border bg-background/50 p-3">
+          <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
+            {t !== null ? `Thread (${comments.length})` : "Comment"}
+          </div>
+          {comments.map((c) => (
+            <CommentBody key={c.id} author={c.author} createdAt={c.createdAt} body={c.body}>
+              <ReactionBar groups={c.reactions} busy={reactBusy} onToggle={react(c.id)} />
+            </CommentBody>
+          ))}
+        </div>
+        <ItemWorkbench
+          rpc={rpc}
+          refObj={refObj}
+          item={entry.item}
+          state={entry.state}
+          replyTo={t !== null ? (first?.id ?? null) : null}
+          resolveId={t !== null && !t.isResolved ? t.id : null}
+          canFix={canFix && t !== null}
+          onChanged={onChanged}
+          onError={onError}
+          onDiscuss={() => onDiscuss(entry.item, entry.path === null ? `${entry.author}'s comment` : commentWhere(entry))}
+          discussButton={{ busy: discussBusy, active: discussActive, started: entry.state.discussThreadId !== null }}
+        />
+      </div>
     </div>
   );
 }

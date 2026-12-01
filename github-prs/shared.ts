@@ -134,6 +134,31 @@ export const fixSchema = z.object({
 });
 export type Fix = z.infer<typeof fixSchema>;
 
+/** An AI read of a review comment on your PR: how much it matters and where to look. */
+export const assessmentSchema = z.object({
+  priority: z.enum(["critical", "high", "medium", "low"]),
+  severity: z.enum(["bug", "question", "nit"]),
+  /** One-line summary of what the reviewer wants. */
+  title: z.string(),
+  /** What's being asked, whether the reviewer is right, and what to do (markdown). */
+  explanation: z.string(),
+  /** agree = reviewer is right; partly; disagree = the code is fine as is. */
+  verdict: z.enum(["agree", "partly", "disagree"]),
+  refs: z
+    .array(z.object({ path: z.string(), startLine: z.number(), endLine: z.number(), note: z.string() }))
+    .default([]),
+});
+export type Assessment = z.infer<typeof assessmentSchema>;
+
+export const analysisStateSchema = z.object({
+  status: z.enum(["idle", "running", "done", "failed"]),
+  threadId: z.string().nullable(),
+  finishedAt: z.string().nullable(),
+  error: z.string().nullable(),
+});
+export type AnalysisState = z.infer<typeof analysisStateSchema>;
+export const emptyAnalysis = (): AnalysisState => ({ status: "idle", threadId: null, finishedAt: null, error: null });
+
 export const itemStateSchema = z.object({
   triage: z.enum(TRIAGES),
   draft: z.string().nullable(),
@@ -141,6 +166,7 @@ export const itemStateSchema = z.object({
   draftThreadId: z.string().nullable(),
   /** Persistent per-comment discussion thread (right pane), reused across opens. */
   discussThreadId: z.string().nullable().default(null),
+  assessment: assessmentSchema.nullable().default(null),
   fix: fixSchema.nullable(),
   postedAt: z.string().nullable(),
 });
@@ -152,6 +178,7 @@ export const emptyItem = (): ItemState => ({
   draftStatus: null,
   draftThreadId: null,
   discussThreadId: null,
+  assessment: null,
   fix: null,
   postedAt: null,
 });
@@ -326,6 +353,8 @@ export const prDetailSchema = z.object({
   items: z.record(z.string(), itemStateSchema),
   review: reviewStateSchema,
   walkthrough: walkthroughSchema,
+  /** The "Analyze comments" worker for review comments on this PR. */
+  analysis: analysisStateSchema.default(emptyAnalysis()),
   checkout: checkoutSchema.nullable(),
   worktree: reviewWorktreeSchema.nullable().default(null),
   fetchedAt: z.string(),
