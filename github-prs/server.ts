@@ -7,9 +7,9 @@
 // threads (same pattern as the rfcs plugin): the worker reads the local
 // checkout and publishes its result with a plugin tool; the panel shows it.
 import { execFile } from "node:child_process";
-import { readdir, writeFile, unlink } from "node:fs/promises";
+import { mkdir, readdir, rm, writeFile, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { defineRpcContract, defineCli, cliCommand, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -47,6 +47,7 @@ import {
   type ReactionGroup,
   type ReviewState,
   type ReviewThread,
+  type ReviewWorktree,
   type Walkthrough,
 } from "./shared";
 
@@ -714,6 +715,7 @@ export default async function plugin(bb: BbPluginApi) {
       review: state.review ?? emptyReview(),
       walkthrough: state.walkthrough ?? emptyWalkthrough(),
       checkout,
+      worktree: await readWorktree(ref),
       fetchedAt: new Date().toISOString(),
     };
   }
@@ -728,6 +730,111 @@ export default async function plugin(bb: BbPluginApi) {
   ]);
   const detailCache = new Map<string, PrDetail>();
   const DETAIL_TTL_MS = 60_000;
+
+  // ---- review worktrees ----
+  // Workers read PR code from a throwaway detached worktree of the PR head,
+  // refetched before every run — never from the user's working checkout, which
+  // may be on another branch or behind the PR (on a stacked PR the files the
+  // PR does not touch then look nothing like the PR's). The worktree is added
+  // from the matching checkout, so it shares that repo's object store, lives
+  // under the plugin's data directory, and is removed when the PR leaves the
+  // list. The working checkout is still where proposed fixes are applied.
+  const worktreesRoot = join(dirname(db.name), "worktrees");
+  const worktreeKey = (ref: PrRef) => `worktree:${prKey(ref)}`;
+  function worktreeDir(ref: PrRef): string {
+    return join(worktreesRoot, `${ref.owner}--${ref.repo}--${ref.number}`.toLowerCase());
+  }
+
+  /** The PR's worktree as it is on disk, without fetching; null when none exists. */
+  async function readWorktree(ref: PrRef): Promise<ReviewWorktree | null> {
+    const saved = await bb.storage.kv.get<ReviewWorktree>(worktreeKey(ref));
+    if (saved === undefined) return null;
+    const headSha = await git(saved.path, ["rev-parse", "HEAD"])
+      .then((s) => s.trim())
+      .catch(() => null);
+    if (headSha === null) {
+      await bb.storage.kv.delete(worktreeKey(ref));
+      return null;
+    }
+    return { ...saved, headSha };
+  }
+
+  const worktreeRefreshes = new Map<string, Promise<ReviewWorktree | null>>();
+  /**
+   * Fetch the PR head and base from origin and point the PR's worktree at the
+   * fetched head, creating it on first use. Concurrent callers for one PR share
+   * a refresh. Returns null when there is no local checkout to add the worktree
+   * from or git fails; callers then fall back to the working checkout.
+   */
+  function ensureWorktree(ref: PrRef, summary: { headRefName: string; baseRefName: string }): Promise<ReviewWorktree | null> {
+    const key = prKey(ref);
+    const pending = worktreeRefreshes.get(key);
+    if (pending !== undefined) return pending;
+    const task = refreshWorktree(ref, summary).finally(() => worktreeRefreshes.delete(key));
+    worktreeRefreshes.set(key, task);
+    return task;
+  }
+
+  async function refreshWorktree(ref: PrRef, summary: { headRefName: string; baseRefName: string }): Promise<ReviewWorktree | null> {
+    const source = (await checkoutMap()).get(`${ref.owner}/${ref.repo}`.toLowerCase());
+    if (source === undefined) return null;
+    const dir = worktreeDir(ref);
+    const { headRefName: head, baseRefName: base } = summary;
+    try {
+      await mkdir(worktreesRoot, { recursive: true });
+      await git(source, [
+        "fetch",
+        "--quiet",
+        "--no-tags",
+        "origin",
+        `+refs/heads/${head}:refs/remotes/origin/${head}`,
+        `+refs/heads/${base}:refs/remotes/origin/${base}`,
+      ]);
+      // Forget worktree records whose directories are gone (e.g. a deleted data dir).
+      await git(source, ["worktree", "prune"]);
+      const live = await git(dir, ["rev-parse", "--git-dir"])
+        .then(() => true)
+        .catch(() => false);
+      if (live) {
+        // Drop anything a worker left behind, then move to the fetched head.
+        await git(dir, ["reset", "--quiet", "--hard", `origin/${head}`]);
+        await git(dir, ["clean", "-fdq"]);
+      } else {
+        await rm(dir, { recursive: true, force: true });
+        await git(source, ["worktree", "add", "--quiet", "--detach", dir, `origin/${head}`]);
+      }
+      const headSha = (await git(dir, ["rev-parse", "HEAD"])).trim();
+      const worktree: ReviewWorktree = {
+        path: dir,
+        headRefName: head,
+        baseRefName: base,
+        headSha,
+        refreshedAt: new Date().toISOString(),
+      };
+      await bb.storage.kv.set(worktreeKey(ref), worktree);
+      return worktree;
+    } catch (cause) {
+      bb.log.warn(`review worktree for ${prKey(ref)}: ${describe(cause)}`);
+      return null;
+    }
+  }
+
+  /** Remove the worktrees of PRs no longer in the list (merged/closed). */
+  async function pruneWorktrees(prs: PrSummary[]): Promise<void> {
+    const keep = new Set(prs.map((p) => worktreeDir(p)));
+    for (const key of await bb.storage.kv.list("worktree:")) {
+      const wt = await bb.storage.kv.get<ReviewWorktree>(key);
+      if (wt === undefined) continue;
+      if (keep.has(wt.path)) continue;
+      try {
+        const common = (await git(wt.path, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim();
+        await git(dirname(common), ["worktree", "remove", "--force", wt.path]);
+      } catch {
+        await rm(wt.path, { recursive: true, force: true }).catch(() => undefined);
+      }
+      await bb.storage.kv.delete(key);
+    }
+  }
 
   function readCachedDetail(key: string): PrDetail | undefined {
     const hit = detailCache.get(key);
@@ -823,6 +930,7 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (cause) {
       bb.log.warn(`detail cache prune: ${describe(cause)}`);
     }
+    void pruneWorktrees(prs).catch((cause: unknown) => bb.log.warn(`worktree prune: ${describe(cause)}`));
   }
 
   /** Warm the detail cache for listed PRs so first click is instant. One at a time. */
@@ -958,26 +1066,53 @@ export default async function plugin(bb: BbPluginApi) {
       .join("\n\n");
   }
 
-  function prContextText(detail: PrDetail): string {
+  /**
+   * Where the worker reads code. With a worktree, that is the PR head; the
+   * working checkout is then mentioned only so the worker does not read from
+   * it — except for "fix", whose patch must apply to the working checkout.
+   */
+  function prContextText(detail: PrDetail, worktree: ReviewWorktree | null, purpose: "read" | "fix" = "read"): string {
     const s = detail.summary;
-    const checkoutLine =
-      detail.checkout === null
-        ? "No local checkout was found for this repo; work from the diff context given here and `gh` reads only."
-        : `The repo is checked out locally at ${JSON.stringify(detail.checkout.path)} (currently on branch ${detail.checkout.branch ?? "?"}; the PR branch is ${s.headRefName}). Read code there.`;
+    const where: string[] = [];
+    if (worktree !== null) {
+      where.push(
+        `The PR head (${worktree.headRefName} at ${worktree.headSha.slice(0, 12)}, fetched from GitHub at ${worktree.refreshedAt}) is checked out READ-ONLY at ${JSON.stringify(worktree.path)}. Read the PR's code there: it is exactly what is on GitHub now, including the files the PR does not touch. The base branch is \`origin/${worktree.baseRefName}\` in that worktree, so \`git -C ${worktree.path} diff origin/${worktree.baseRefName}...HEAD\` is the PR's diff. Never edit files or run git write commands in it.`,
+      );
+    }
+    if (detail.checkout !== null) {
+      const c = detail.checkout;
+      if (purpose === "fix") {
+        where.push(
+          `The author's working checkout is at ${JSON.stringify(c.path)} (on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). Proposed patches are applied there, so generate them against its files as they are on disk.`,
+        );
+      } else if (worktree === null) {
+        where.push(
+          `The repo is checked out locally at ${JSON.stringify(c.path)} (currently on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). The PR head could not be fetched into a separate worktree, so read code there, but for any file that may differ from the PR trust \`gh pr diff\` and \`gh api repos/${s.owner}/${s.repo}/contents/<path>?ref=${s.headRefName} -H "Accept: application/vnd.github.raw"\` over the files on disk.`,
+        );
+      } else {
+        where.push(
+          `The user's own working checkout at ${JSON.stringify(c.path)} is on branch ${c.branch ?? "?"}; it may be behind the PR or on another branch, so do not read PR code from it.`,
+        );
+      }
+    }
+    if (where.length === 0) {
+      where.push("No local checkout was found for this repo; work from the diff context given here and `gh` reads only.");
+    }
     return [
       `PR: ${prKey(s)} — ${s.title} (${s.headRefName} -> ${s.baseRefName})`,
       `PR description:\n${detail.body === "" ? "(none)" : detail.body.slice(0, 4000)}`,
-      checkoutLine,
+      ...where,
     ].join("\n\n");
   }
 
   async function startDraft(ref: PrRef, item: string, guidance: string): Promise<ItemState> {
     const detail = await getDetail(ref);
+    const worktree = await ensureWorktree(ref, detail.summary);
     const { replyVoice } = await settings.get();
     const key = prKey(ref);
     const prompt = [
       `You are drafting the PR author's reply to a review comment on GitHub PR ${key}.`,
-      prContextText(detail),
+      prContextText(detail, worktree),
       threadContextText(detail, item),
       guidance.trim() === "" ? null : `Guidance from the author: ${guidance.trim()}`,
       `Voice: ${replyVoice}`,
@@ -1001,13 +1136,14 @@ export default async function plugin(bb: BbPluginApi) {
     if (detail.checkout === null) {
       throw new Error(`No local checkout for ${ref.owner}/${ref.repo} under the configured repos directory.`);
     }
+    const worktree = await ensureWorktree(ref, detail.summary);
     const key = prKey(ref);
     const branchWarning = detail.checkout.onPrBranch
       ? null
-      : `NOTE: the checkout is on branch ${detail.checkout.branch ?? "?"}, not the PR branch ${detail.summary.headRefName}. Still generate the patch against the files as they are on disk; mention the branch mismatch in the summary.`;
+      : `NOTE: the working checkout is on branch ${detail.checkout.branch ?? "?"}, not the PR branch ${detail.summary.headRefName}. Still generate the patch against the files as they are on disk there; mention the branch mismatch in the summary.`;
     const prompt = [
       `You are proposing the code change that addresses one review comment on GitHub PR ${key}.`,
-      prContextText(detail),
+      prContextText(detail, worktree, "fix"),
       threadContextText(detail, item),
       guidance.trim() === "" ? null : `Guidance from the author: ${guidance.trim()}`,
       branchWarning,
@@ -1038,20 +1174,21 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     const detail = await getDetail(ref);
+    const worktree = await ensureWorktree(ref, detail.summary);
     const key = prKey(ref);
     const isFinding = item.startsWith("f:");
     const prompt = [
       isFinding
         ? `You are the reviewer's standing discussion partner for ONE finding of their review of GitHub PR ${key} (they are reviewing someone else's PR). This conversation is shown in a pane next to the finding and persists; the reviewer will come back to it.`
         : `You are the PR author's standing discussion partner for ONE review comment on GitHub PR ${key}. This conversation is shown in a pane next to the comment and persists; the author will come back to it.`,
-      prContextText(detail),
+      prContextText(detail, worktree),
       threadContextText(detail, item),
       isFinding
-        ? `Open by walking through the finding: the relevant code (read it in the checkout — note the checkout may be on a different branch than the PR; prefer \`gh pr diff ${detail.summary.number} --repo ${ref.owner}/${ref.repo}\` for the changed lines), how confident you are the finding is real, what the counter-arguments are, and how severe it actually is. Keep the opening under ~300 words, specific, with file:line references.`
-        : `Open by explaining the comment: what the reviewer is asking for, the relevant code (read it in the checkout), whether the comment is right, and the realistic options with their trade-offs. Keep the opening under ~300 words, specific, with file:line references.`,
+        ? `Open by walking through the finding: the relevant code (read it at the PR head named above; \`gh pr diff ${detail.summary.number} --repo ${ref.owner}/${ref.repo}\` gives the changed lines), how confident you are the finding is real, what the counter-arguments are, and how severe it actually is. Keep the opening under ~300 words, specific, with file:line references.`
+        : `Open by explaining the comment: what the reviewer is asking for, the relevant code (read it at the PR head named above), whether the comment is right, and the realistic options with their trade-offs. Keep the opening under ~300 words, specific, with file:line references.`,
       isFinding
         ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). It lands in the finding's comment box in the PR panel, where the reviewer edits and posts it; never post to GitHub yourself, and never edit files.`
-        : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), verified with \`git apply --check\` first; publishing replaces the card's current proposed fix. Only edit files in the checkout directly when the author explicitly asks you to in this conversation.`,
+        : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), verified with \`git apply --check\` against the author's working checkout first; publishing replaces the card's current proposed fix. Only edit files in the author's working checkout directly when the author explicitly asks you to in this conversation.`,
     ].join("\n\n");
     const threadId = await spawnWorker(`Discuss: ${key} ${isFinding ? "finding" : item.startsWith("ic:") ? "comment" : "thread"}`, prompt, {
       ghprKind: "discuss",
@@ -1089,10 +1226,12 @@ export default async function plugin(bb: BbPluginApi) {
       return true;
     });
     if (!claimed) return (await readState(ref)).review ?? emptyReview();
+    const worktree = await ensureWorktree(ref, detail.summary);
+    const codeDir = worktree?.path ?? detail.checkout?.path ?? null;
     const prompt = [
       `You are reviewing GitHub PR ${key} on behalf of the reviewer (they were asked to review it; they make the final call on every finding).`,
-      prContextText(detail),
-      `Run the review with the code-review skill: invoke the Skill tool with skill "code-review" and args "high https://github.com/${ref.owner}/${ref.repo}/pull/${ref.number} --max-findings 20"${detail.checkout === null ? "" : `, working from the checkout directory ${JSON.stringify(detail.checkout.path)}`}, and follow it to completion (it fetches the PR diff itself and verifies findings). Only if that skill is unavailable in this session, review manually: get the diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`, hunt for real bugs the change introduces, and verify every suspicion against the actual code.`,
+      prContextText(detail, worktree),
+      `Run the review with the code-review skill: invoke the Skill tool with skill "code-review" and args "high https://github.com/${ref.owner}/${ref.repo}/pull/${ref.number} --max-findings 20"${codeDir === null ? "" : `, working from the ${worktree === null ? "checkout" : "PR-head worktree"} directory ${JSON.stringify(codeDir)}`}, and follow it to completion (it fetches the PR diff itself and verifies findings). Only if that skill is unavailable in this session, review manually: get the diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`, hunt for real bugs the change introduces, and verify every suspicion against the actual code.`,
       `Map every finding the skill reports to the panel — do not add findings the skill did not report, and do not drop any it kept. For each:
 - severity (the kind): the skill's "important" → "bug"; "pre_existing" → "question" (say it is pre-existing in the comment); "nit" → "nit" (prefix its comment with "[nit]").
 - confidence: the skill's verify verdict CONFIRMED → "confirmed"; PLAUSIBLE (or no verify pass) → "plausible".
@@ -1132,9 +1271,10 @@ export default async function plugin(bb: BbPluginApi) {
     const list = missing
       .map((f) => `- findingId ${JSON.stringify(f.id)}: [${f.priority}] ${f.title} — flagged at ${f.path}${f.line === null ? "" : `:${f.line}`}\n  ${f.body.replace(/\s+/g, " ").slice(0, 1200)}`)
       .join("\n");
+    const worktree = await ensureWorktree(ref, detail.summary);
     const prompt = [
       `For each review finding below on GitHub PR ${key}, find the code locations a reviewer must look at to understand it.`,
-      prContextText(detail),
+      prContextText(detail, worktree),
       `Findings:\n${list}`,
       `For each finding give 1–5 locations { path, startLine, endLine, note } with line numbers in the file AS OF THE PR HEAD — read files with \`gh api repos/${ref.owner}/${ref.repo}/contents/<path>?ref=${detail.summary.headRefName} -H "Accept: application/vnd.github.raw"\` and get the diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`. First the exact lines of the issue; then the related context the finding depends on — e.g. a column-width mismatch needs BOTH migrations defining the columns and the code that copies between them. Keep ranges tight (1–15 lines). "note" is a one-or-two-sentence inline annotation of what to see there, like a code-review comment on those lines.`,
       `Publish all of them with ONE ghpr_set_finding_refs call, reply here with one line, and stop. Never edit files or post to GitHub.`,
@@ -1171,10 +1311,13 @@ export default async function plugin(bb: BbPluginApi) {
       return true;
     });
     if (!claimed) return (await readState(ref)).walkthrough ?? emptyWalkthrough();
+    const worktree = await ensureWorktree(ref, detail.summary);
     const prompt = [
       `Build a ground-up walkthrough of GitHub PR ${key} for its reviewer: an ordered tour that builds the context needed to understand the change, starting from the existing code it builds on and ending at the new behavior.`,
-      prContextText(detail),
-      `Get the authoritative diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`; read the surrounding pre-existing code in the checkout (note it may be on a different branch — prefer \`git -C <checkout> show origin/${detail.summary.baseRefName}:<path>\` or the files as they are for pre-existing context).`,
+      prContextText(detail, worktree),
+      worktree === null
+        ? `Get the authoritative diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`; read the surrounding pre-existing code in the checkout (note it may be on a different branch — prefer \`git -C <checkout> show origin/${detail.summary.baseRefName}:<path>\` or the files as they are for pre-existing context).`
+        : `Get the authoritative diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\` (or \`git diff origin/${detail.summary.baseRefName}...HEAD\` in the worktree); read the surrounding pre-existing code in the PR-head worktree named above.`,
       `Structure: 5–12 steps, each one concept — e.g. "the data model this builds on", "where requests enter", "the new store", "how the pieces connect", "edge cases and tests". Each step has: a title; a markdown body (plain language, 3–8 sentences, say WHY the piece exists); and 1–3 code sections. A section is { path, kind, code, startLine }: kind "context" = PRE-EXISTING code shown for understanding — pass the plain source text exactly as in the file with its real starting line number; kind "added" = code THIS PR changes — pass the relevant unified diff hunk(s) for that file (with the @@ header) so additions and removals are highlighted. Never mislabel: if the code is not part of this PR's diff it is "context".`,
       `Publish once with ghpr_publish_walkthrough (title + steps), then reply here with one line and stop. The reviewer steps through it in the PR panel.`,
     ].join("\n\n");

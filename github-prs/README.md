@@ -24,6 +24,14 @@ GitHub access uses the `gh` CLI's login (read via GraphQL/REST, writes via
 REST + `resolveReviewThread`). Local checkouts are matched by origin URL
 under the configured repos directory (default `~/repos`).
 
+Worker threads (review rounds, walkthroughs, finding locators, discussions,
+reply drafts) read code from a throwaway detached worktree of the PR head,
+not from your checkout. The worktree is added from your matching checkout
+(so it shares the object store) under the plugin's data directory, fetched
+and reset to the PR head before every run, and removed when the PR leaves
+the list. Your checkout is never switched or pulled; it is only where
+"Propose fix" patches are generated against and "Apply locally" lands.
+
 CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`.
 
 Settings: `searchQuery`, `reposDir`, `replyVoice` (standing guidance for

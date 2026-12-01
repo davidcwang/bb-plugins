@@ -1928,6 +1928,13 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             {detail.checkout.dirty && " · dirty working tree"}
           </p>
         )}
+        {detail.worktree !== null && (
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            Review worktree: <span className="font-mono">{detail.worktree.path}</span> at{" "}
+            <span className="font-mono">{detail.worktree.headSha.slice(0, 12)}</span> (PR head, refetched before every
+            run)
+          </p>
+        )}
       </div>
       {error !== null && (
         <p role="alert" className="rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive">

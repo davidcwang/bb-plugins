@@ -299,6 +299,20 @@ export const checkoutSchema = z.object({
 });
 export type Checkout = z.infer<typeof checkoutSchema>;
 
+/**
+ * A throwaway detached worktree of the PR head, refetched before every worker
+ * run so workers read the PR as it is on GitHub rather than whatever branch the
+ * user's own checkout happens to be on.
+ */
+export const reviewWorktreeSchema = z.object({
+  path: z.string(),
+  headRefName: z.string(),
+  baseRefName: z.string(),
+  headSha: z.string(),
+  refreshedAt: z.string(),
+});
+export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
+
 export const prDetailSchema = z.object({
   summary: prSummarySchema,
   body: z.string(),
@@ -313,6 +327,7 @@ export const prDetailSchema = z.object({
   review: reviewStateSchema,
   walkthrough: walkthroughSchema,
   checkout: checkoutSchema.nullable(),
+  worktree: reviewWorktreeSchema.nullable().default(null),
   fetchedAt: z.string(),
 });
 export type PrDetail = z.infer<typeof prDetailSchema>;
