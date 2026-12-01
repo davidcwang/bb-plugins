@@ -1440,6 +1440,7 @@ function FindingContext({
   refs,
   files,
   missing,
+  attached = null,
 }: {
   rpc: Rpc;
   refObj: PrRef;
@@ -1449,8 +1450,19 @@ function FindingContext({
   files: PrFile[];
   /** Shown when only the flagged line is known: a hint plus a way to find related code. */
   missing: { hint: string; busy: boolean; busyLabel: string; actionLabel: string; onAction: () => void } | null;
+  /** Index into refs of the lines the review comment attaches to, if any. */
+  attached?: number | null;
 }) {
   const [index, setIndex] = useRemembered<number>(`ghpr:${prKey(refObj)}:loc:${id}`, 0);
+  // When the attach target changes (picker or discussion), jump the view to it.
+  const attachedRef = attached === null ? undefined : refs[attached];
+  const attachedKey = attachedRef === undefined ? null : `${attachedRef.path}:${attachedRef.startLine}-${attachedRef.endLine}`;
+  const seenAttached = useRef(attachedKey);
+  useEffect(() => {
+    if (attachedKey === seenAttached.current) return;
+    seenAttached.current = attachedKey;
+    if (attached !== null) setIndex(attached);
+  }, [attachedKey, attached, setIndex]);
   const active = refs[Math.min(index, refs.length - 1)];
   const patch = files.find((f) => f.path === active.path)?.patch ?? null;
   return (
@@ -1498,6 +1510,12 @@ function FindingContext({
               </span>
               <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">{dir}</span>
               <span className="pl-5 text-[10px] text-muted-foreground">{changed ? "changed in this PR" : "existing file"}</span>
+              {i === attached && (
+                <span className="ml-5 inline-flex w-fit items-center gap-1 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                  <Icon name="MessageSquare" className="size-3" />
+                  Comment attaches here
+                </span>
+              )}
             </button>
           );
         })}
@@ -1505,6 +1523,13 @@ function FindingContext({
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5">
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{active.path}</span>
+          {attachedRef !== undefined && attachedRef === active && (
+            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+              <Icon name="MessageSquare" className="size-3" />
+              Comment attaches to lines {active.startLine}
+              {active.endLine !== active.startLine ? `–${active.endLine}` : ""}
+            </span>
+          )}
           <Button variant="ghost" size="sm" className="h-5 px-1" disabled={index === 0} onClick={() => setIndex((i) => i - 1)} aria-label="Previous location">
             <Icon name="ChevronUp" className="size-3.5" />
           </Button>
@@ -1741,7 +1766,8 @@ function FindingCard({
             rpc={rpc}
             refObj={refObj}
             id={finding.id}
-            refs={refsOf(finding)}
+            refs={locations}
+            attached={chosen}
             files={files}
             missing={
               finding.refs.length === 0
