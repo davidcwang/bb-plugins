@@ -1163,7 +1163,7 @@ export default async function plugin(bb: BbPluginApi) {
       threadContextText(detail, item),
       guidance.trim() === "" ? null : `Guidance from the author: ${guidance.trim()}`,
       branchWarning,
-      `Work READ-ONLY: never edit, create, or delete files, and never run git write commands. Read the code at ${JSON.stringify(detail.checkout.path)}, decide the minimal change that addresses the comment, and produce one unified diff against the files as they are on disk (standard \`diff --git a/... b/...\` format, paths relative to the repo root). Verify it applies by writing it to a file under $TMPDIR and running \`git -C ${detail.checkout.path} apply --check <file>\` — that command does not modify anything. Then publish it with the ghpr_publish_fix tool (item ${JSON.stringify(item)}): a two-to-four-sentence summary of what the change does and why, plus the patch. Reply here with one line and stop. The author previews the patch in the PR panel and applies it from there.`,
+      `Work READ-ONLY: never edit, create, or delete files, and never run git write commands. Read the code at ${JSON.stringify(detail.checkout.path)}, decide the minimal change that addresses the comment, and produce one unified diff against the files as they are on disk (standard \`diff --git a/... b/...\` format, paths relative to the repo root). Verify it applies by writing it to a file under $TMPDIR and running \`git -C ${detail.checkout.path} apply --check <file>\` — that command does not modify anything. Then publish it with the ghpr_publish_fix tool, including "notes": one inline note per meaningful change — { path, startLine, endLine, note } with line numbers on the NEW (patched) side of that file's hunk, saying in one or two sentences what that change does and why, like a code-review comment on those lines — (item ${JSON.stringify(item)}): a two-to-four-sentence summary of what the change does and why, plus the patch. Reply here with one line and stop. The author previews the patch in the PR panel and applies it from there.`,
     ]
       .filter((x): x is string => x !== null)
       .join("\n\n");
@@ -1173,7 +1173,7 @@ export default async function plugin(bb: BbPluginApi) {
       ghprItem: item,
     });
     return mutateItem(ref, item, (it) => {
-      it.fix = { status: "pending", summary: "", patch: "", error: null, threadId, appliedAt: null };
+      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null };
     });
   }
 
@@ -1204,7 +1204,7 @@ export default async function plugin(bb: BbPluginApi) {
         : `Open by explaining the comment: what the reviewer is asking for, the relevant code (read it at the PR head named above), whether the comment is right, and the realistic options with their trade-offs. Keep the opening under ~300 words, specific, with file:line references.`,
       isFinding
         ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). It lands in the finding's comment box in the PR panel, where the reviewer edits and posts it; never post to GitHub yourself, and never edit files.`
-        : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), verified with \`git apply --check\` against the author's working checkout first; publishing replaces the card's current proposed fix. Only edit files in the author's working checkout directly when the author explicitly asks you to in this conversation.`,
+        : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), verified with \`git apply --check\` against the author's working checkout first, with "notes" — one inline note per meaningful change on the new side of the patch saying what it does and why; publishing replaces the card's current proposed fix. Only edit files in the author's working checkout directly when the author explicitly asks you to in this conversation.`,
     ].join("\n\n");
     const threadId = await spawnWorker(`Discuss: ${key} ${isFinding ? "finding" : item.startsWith("ic:") ? "comment" : "thread"}`, prompt, {
       ghprKind: "discuss",
@@ -1581,8 +1581,19 @@ export default async function plugin(bb: BbPluginApi) {
       item: z.string(),
       summary: z.string().min(1).max(4000),
       patch: z.string().min(1).max(400_000),
+      notes: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            startLine: z.number().int().positive(),
+            endLine: z.number().int().positive(),
+            note: z.string().min(1).max(2000),
+          }),
+        )
+        .max(30)
+        .default([]),
     }),
-    async execute({ item, summary, patch }, { threadId }) {
+    async execute({ item, summary, patch, notes }, { threadId }) {
       try {
         const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
         if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR comment.");
@@ -1602,7 +1613,15 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
         await mutateItem(ref, itemId, (it) => {
-          it.fix = { status: "ready", summary, patch, error: null, threadId, appliedAt: null };
+          it.fix = {
+            status: "ready",
+            summary,
+            patch,
+            notes: notes.map((n) => ({ ...n, endLine: Math.max(n.endLine, n.startLine) })),
+            error: null,
+            threadId,
+            appliedAt: null,
+          };
         });
         return "Proposed fix published to the PR panel.";
       } catch (cause) {

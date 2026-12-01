@@ -124,10 +124,21 @@ export type Check = z.infer<typeof checkSchema>;
 export const TRIAGES = ["pending", "address", "wont-fix", "done"] as const;
 export type Triage = (typeof TRIAGES)[number];
 
+/** An inline note on a proposed fix, on the patched (new) side of one file. */
+export const fixNoteSchema = z.object({
+  path: z.string(),
+  startLine: z.number(),
+  endLine: z.number(),
+  note: z.string(),
+});
+export type FixNote = z.infer<typeof fixNoteSchema>;
+
 export const fixSchema = z.object({
   status: z.enum(["pending", "ready", "failed", "applied"]),
   summary: z.string(),
   patch: z.string(),
+  /** Per-file inline notes explaining each change; empty on older fixes. */
+  notes: z.array(fixNoteSchema).default([]),
   error: z.string().nullable(),
   threadId: z.string().nullable(),
   appliedAt: z.string().nullable(),

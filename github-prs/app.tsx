@@ -29,6 +29,7 @@ import {
   prKey,
   type Finding,
   type FindingRef,
+  type FixNote,
   type Assessment,
   commentTarget,
   describeTarget,
@@ -612,6 +613,121 @@ function Textarea({
   );
 }
 
+/** +/− line counts of a single-file unified patch. */
+function patchCounts(patch: string): { add: number; del: number } {
+  let add = 0;
+  let del = 0;
+  for (const l of patch.split("\n")) {
+    if (l.startsWith("+++") || l.startsWith("---")) continue;
+    if (l.startsWith("+")) add++;
+    else if (l.startsWith("-")) del++;
+  }
+  return { add, del };
+}
+
+/** A proposed fix laid out like "where to look": changed files on the left, the diff with inline notes on the right. */
+function FixFiles({ patch, notes, storageKey }: { patch: string; notes: FixNote[]; storageKey: string }) {
+  const codeTheme = useCodeTheme();
+  const files = useMemo(() => splitPatch(patch), [patch]);
+  const [index, setIndex] = useRemembered<number>(`${storageKey}:file`, 0);
+  if (files.length === 0) return null;
+  const active = files[Math.min(index, files.length - 1)];
+  const fileNotes = notes.filter((n) => n.path === active.path);
+  const withHeader = active.patch.startsWith("diff --git")
+    ? active.patch
+    : `diff --git a/${active.path} b/${active.path}\n--- a/${active.path}\n+++ b/${active.path}\n${active.patch}`;
+  return (
+    <div className="flex overflow-hidden rounded-md border border-border">
+      <div className="w-60 shrink-0 space-y-0.5 overflow-y-auto border-r border-border bg-card py-1.5">
+        <div className="px-3 pb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Files changed</div>
+        {files.map((f, i) => {
+          const name = f.path.split("/").pop() ?? f.path;
+          const dir = f.path.slice(0, f.path.length - name.length);
+          const c = patchCounts(f.patch);
+          const n = notes.filter((x) => x.path === f.path).length;
+          return (
+            <button
+              key={i}
+              type="button"
+              onClick={() => setIndex(i)}
+              title={f.path}
+              className={cn("flex w-full flex-col gap-0.5 px-3 py-1.5 text-left transition-colors", f === active ? "bg-primary/10" : "hover:bg-accent")}
+            >
+              <span className="flex items-center gap-1.5 text-xs">
+                <span className="inline-flex size-4 shrink-0 items-center justify-center rounded-full bg-muted text-[9px] font-semibold text-muted-foreground">
+                  {i + 1}
+                </span>
+                <span className={cn("min-w-0 flex-1 truncate font-mono", f === active && "font-semibold")}>{name}</span>
+                <span className="shrink-0 font-mono text-[10px] text-green-600 dark:text-green-400">+{c.add}</span>
+                <span className="shrink-0 font-mono text-[10px] text-destructive">−{c.del}</span>
+              </span>
+              <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">{dir}</span>
+              {n > 0 && (
+                <span className="inline-flex items-center gap-1 pl-5 text-[10px] text-muted-foreground">
+                  <Icon name="MessageSquare" className="size-3" />
+                  {n} note{n === 1 ? "" : "s"}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-3 py-1.5">
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{active.path}</span>
+          <Button variant="ghost" size="sm" className="h-5 px-1" disabled={index === 0} onClick={() => setIndex((i) => i - 1)} aria-label="Previous file">
+            <Icon name="ChevronUp" className="size-3.5" />
+          </Button>
+          <span className="text-[10px] text-muted-foreground">
+            {Math.min(index, files.length - 1) + 1}/{files.length}
+          </span>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-5 px-1"
+            disabled={index >= files.length - 1}
+            onClick={() => setIndex((i) => i + 1)}
+            aria-label="Next file"
+          >
+            <Icon name="ChevronDown" className="size-3.5" />
+          </Button>
+        </div>
+        <div className="max-h-[60vh] overflow-auto bg-background">
+          <PatchDiff<string, undefined>
+            patch={withHeader}
+            lineAnnotations={fileNotes.map((n) => ({ side: "additions" as const, lineNumber: n.endLine, metadata: n.note }))}
+            renderAnnotation={(a) => (
+              <div className="mx-2 my-1.5 whitespace-normal break-words rounded-md border border-primary/40 bg-card px-3 py-2 font-sans text-xs leading-relaxed text-foreground">
+                <div className="mb-0.5 flex items-center gap-1 text-[10px] text-muted-foreground">
+                  <Icon name="MessageSquare" className="size-3" />
+                  {(() => {
+                    const n = fileNotes.find((x) => x.endLine === a.lineNumber && x.note === a.metadata);
+                    return n === undefined || n.startLine === n.endLine ? `line ${a.lineNumber}` : `lines ${n.startLine}–${n.endLine}`;
+                  })()}
+                </div>
+                {a.metadata}
+              </div>
+            )}
+            options={{
+              theme: codeTheme.name as never,
+              themeType: codeTheme.mode,
+              diffStyle: "unified",
+              disableFileHeader: true,
+              overflow: "wrap",
+              hunkSeparators: "simple",
+            }}
+          />
+        </div>
+        {fileNotes.length === 0 && notes.length === 0 && (
+          <p className="border-t border-border px-3 py-1 text-[10px] text-muted-foreground">
+            This fix was proposed before per-change notes existed — Regenerate to get them.
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** Reply drafting + posting + fix proposal for one item (review thread or issue comment). */
 function ItemWorkbench({
   rpc,
@@ -818,16 +934,7 @@ function ItemWorkbench({
               {fix.summary !== "" && <Markdown content={fix.summary} className="text-sm" />}
               {fix.status === "ready" && fixActions}
               {fix.patch !== "" && (
-                <div className="space-y-2">
-                  {splitPatch(fix.patch).map((f, i) => (
-                    <div key={i} className="overflow-hidden rounded-md border border-border">
-                      <div className="border-b border-border bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
-                        {f.path}
-                      </div>
-                      <Diff patch={f.patch} path={f.path} />
-                    </div>
-                  ))}
-                </div>
+                <FixFiles patch={fix.patch} notes={fix.notes} storageKey={`ghpr:${prKey(refObj)}:fix:${item}`} />
               )}
               {fix.status === "ready" && fix.patch !== "" && fixActions}
               {fix.status === "failed" && (
