@@ -4,7 +4,7 @@
 // Overview / Files / Comments — where each review thread carries triage state,
 // an AI-draftable reply you edit and post, reactions, resolve, and a proposed
 // fix you can preview as a diff and apply to the local checkout.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   definePluginApp,
@@ -1383,6 +1383,7 @@ function FileContext({
           </button>
         )}
         {windowPatch !== null && (
+          <RenderBoundary key={windowPatch} fallback={<pre className="overflow-x-auto p-2 font-mono text-[11px]">{windowPatch}</pre>}>
           <PatchDiff<string, undefined>
             patch={windowPatch}
             selectedLines={{ start, end, side: "additions" }}
@@ -1406,6 +1407,7 @@ function FileContext({
               unsafeCSS: HIDE_SEPARATORS,
             }}
           />
+          </RenderBoundary>
         )}
         {hi < total && (
           <button type="button" onClick={() => setPadBelow((p) => p + 40)} className="w-full py-1 text-[11px] text-muted-foreground hover:bg-accent">
@@ -3066,6 +3068,20 @@ function MermaidDiagram({ source }: { source: string }) {
       ) : (
         <div className="flex justify-center overflow-x-auto p-3 [&_svg]:h-auto [&_svg]:max-w-full" dangerouslySetInnerHTML={{ __html: svg }} />
       )}
+      {svg !== null && error === null && /classDef\s+(focus|added)\b/.test(source) && (
+        <div className="flex flex-wrap items-center gap-3 border-t border-border px-3 py-1.5 text-[10px] text-muted-foreground">
+          {/classDef\s+focus\b/.test(source) && (
+            <span className="inline-flex items-center gap-1">
+              <span className="size-2.5 rounded-sm bg-[#f59e0b]" /> new on this slide
+            </span>
+          )}
+          {/classDef\s+added\b/.test(source) && (
+            <span className="inline-flex items-center gap-1">
+              <span className="size-2.5 rounded-sm bg-[#16a34a]" /> added by this PR
+            </span>
+          )}
+        </div>
+      )}
       {showSource && error === null && (
         <pre className="overflow-x-auto whitespace-pre border-t border-border bg-muted/20 p-2 font-mono text-[11px]">{source}</pre>
       )}
@@ -3083,6 +3099,7 @@ function WalkthroughView({
   storageKey: string;
 }) {
   const [step, setStep] = useRemembered<number>(`${storageKey}:step`, 0);
+  const [outline, setOutline] = useState(false);
   const steps = walkthrough.steps;
   // A fresh walkthrough restarts the tour.
   const stamp = walkthrough.finishedAt;
@@ -3121,96 +3138,199 @@ function WalkthroughView({
     );
   }
 
-  const nav = (
-    <div className="flex items-center justify-between gap-2">
-      <Button variant="outline" size="sm" disabled={step === 0} onClick={() => setStep((s) => Math.max(0, s - 1))}>
-        <Icon name="ChevronLeft" className="size-3.5" /> Previous
-      </Button>
-      <span className="text-xs text-muted-foreground">
-        Step {Math.min(step + 1, steps.length)} of {steps.length}
-      </span>
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={step >= steps.length - 1}
-        onClick={() => setStep((s) => Math.min(steps.length - 1, s + 1))}
-      >
-        Next <Icon name="ChevronRight" className="size-3.5" />
-      </Button>
-    </div>
-  );
+  const last = steps.length - 1;
+  const at = Math.min(step, last);
+  const go = (i: number) => setStep(Math.max(0, Math.min(last, i)));
+  const sections = current?.sections ?? [];
+  const diagram = current?.diagram ?? null;
+  const takeaway = current?.takeaway ?? null;
 
   return (
-    <div className="flex flex-col gap-3 md:flex-row md:items-start">
-      <div className="w-full shrink-0 self-start rounded-lg border border-border bg-card py-1.5 md:sticky md:top-2 md:max-h-[calc(100vh-10rem)] md:w-64 md:overflow-y-auto">
-        <div className="space-y-2 border-b border-border px-3 pb-2 pt-1">
-          <div className="text-xs font-medium">{walkthrough.title ?? "Walkthrough"}</div>
-          {runModelLabel(walkthrough.model) !== null && (
-            <div className="font-mono text-[10px] text-muted-foreground">Built with {runModelLabel(walkthrough.model)}</div>
-          )}
-          <Button variant="outline" size="sm" className="w-full" onClick={onRun}>
-            <Icon name="RefreshCw" className="size-3.5" />
-            Rebuild walkthrough
-          </Button>
-          <WorkerModelControl />
-        </div>
+    <div
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.target !== e.currentTarget || e.metaKey || e.ctrlKey || e.altKey) return;
+        if (e.key === "ArrowRight" || e.key === "PageDown") {
+          e.preventDefault();
+          go(at + 1);
+        } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+          e.preventDefault();
+          go(at - 1);
+        }
+      }}
+      className="flex flex-col gap-3 rounded-lg outline-none"
+    >
+      {/* deck header: title, progress, controls */}
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border bg-card px-3 py-2">
+        <Icon name="Layers" className="size-4 text-muted-foreground" />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium">{walkthrough.title ?? "Walkthrough"}</span>
+        {runModelLabel(walkthrough.model) !== null && (
+          <span className="font-mono text-[10px] text-muted-foreground">Built with {runModelLabel(walkthrough.model)}</span>
+        )}
+        <Button variant="outline" size="sm" onClick={() => setOutline((v) => !v)}>
+          <Icon name="SlidersHorizontal" className="size-3.5" />
+          {outline ? "Hide outline" : "Outline"}
+        </Button>
+        <Button variant="outline" size="sm" onClick={onRun}>
+          <Icon name="RefreshCw" className="size-3.5" />
+          Rebuild
+        </Button>
+        <WorkerModelControl />
+      </div>
+      <div className="flex items-center gap-1">
         {steps.map((s, i) => (
           <button
             key={i}
             type="button"
-            onClick={() => setStep(i)}
+            aria-label={`Slide ${i + 1}: ${s.title}`}
+            onClick={() => go(i)}
             className={cn(
-              "flex w-full items-start gap-2 px-3 py-1.5 text-left text-xs transition-colors",
-              i === step ? "bg-primary/10 font-medium text-foreground" : "text-muted-foreground hover:bg-accent",
+              "h-1.5 flex-1 rounded-full transition-colors",
+              i === at ? "bg-primary" : i < at ? "bg-primary/40" : "bg-muted hover:bg-muted-foreground/30",
             )}
-          >
-            <span
-              className={cn(
-                "mt-px inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold",
-                i === step ? "bg-primary/20 text-primary" : "bg-muted",
-              )}
-            >
-              {i + 1}
-            </span>
-            <span className="min-w-0 flex-1">{s.title}</span>
-          </button>
+          />
         ))}
       </div>
-      {current !== undefined && (
-        <div className="min-w-0 flex-1 space-y-3">
-          {nav}
-          <div className="space-y-3 rounded-lg border border-border bg-card px-4 py-3">
-            <h3 className="text-sm font-semibold">
-              {step + 1}. {current.title}
-            </h3>
-            <Markdown content={current.body} className="text-sm" />
-            {(current.diagram ?? null) !== null && <MermaidDiagram key={step} source={current.diagram ?? ""} />}
-            {current.sections.map((sec, i) => (
-              <div key={i} className="overflow-hidden rounded-md border border-border">
-                <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-2 py-1">
-                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
-                    {sec.path}
-                    {sec.kind === "context" && sec.startLine !== null ? `:${sec.startLine}` : ""}
-                  </span>
-                  {sec.kind === "added" ? (
-                    <Chip tone="accent">changed in this PR</Chip>
-                  ) : (
-                    <Chip>existing code</Chip>
-                  )}
-                </div>
-                {sec.kind === "added" ? (
-                  <Diff patch={sec.code} path={sec.path} />
-                ) : (
-                  <SourceCode content={sec.code} path={sec.path} />
+      {outline && (
+        <div className="grid gap-1 rounded-lg border border-border bg-card p-1.5 sm:grid-cols-2 xl:grid-cols-3">
+          {steps.map((s, i) => (
+            <button
+              key={i}
+              type="button"
+              onClick={() => go(i)}
+              className={cn(
+                "flex items-start gap-2 rounded px-2 py-1.5 text-left text-xs transition-colors",
+                i === at ? "bg-primary/10 font-medium text-foreground" : "text-muted-foreground hover:bg-accent",
+              )}
+            >
+              <span
+                className={cn(
+                  "mt-px inline-flex size-4 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold",
+                  i === at ? "bg-primary/20 text-primary" : "bg-muted",
                 )}
+              >
+                {i + 1}
+              </span>
+              <span className="min-w-0 flex-1">{s.title}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {/* the slide */}
+      {current !== undefined && (
+        <div className="flex min-h-[60vh] flex-col rounded-xl border border-border bg-card shadow-sm">
+          <div className="space-y-2 border-b border-border px-6 pb-4 pt-5">
+            <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+              Slide {at + 1} of {steps.length}
+              {at > 0 && <span className="normal-case tracking-normal"> · builds on “{steps[at - 1].title}”</span>}
+            </div>
+            <h2 className="text-xl font-semibold leading-tight">{current.title}</h2>
+            {takeaway !== null && (
+              <div className="flex items-start gap-2 rounded-md border-l-4 border-primary bg-primary/5 px-3 py-2 text-sm font-medium">
+                <Icon name="Check" className="mt-0.5 size-4 shrink-0 text-primary" />
+                {takeaway}
               </div>
-            ))}
+            )}
           </div>
-          {nav}
+          <div
+            className={cn(
+              "grid flex-1 gap-5 px-6 py-5",
+              sections.length > 0 && "xl:grid-cols-[minmax(0,5fr)_minmax(0,6fr)]",
+            )}
+          >
+            <div className="min-w-0 space-y-4">
+              <Markdown content={current.body} className="text-sm leading-relaxed" />
+              {diagram !== null && (
+                <RenderBoundary key={`d${at}`} fallback={<pre className="overflow-x-auto font-mono text-[11px]">{diagram}</pre>}>
+                  <MermaidDiagram source={diagram} />
+                </RenderBoundary>
+              )}
+            </div>
+            {sections.length > 0 && (
+              <div className="min-w-0 space-y-3">
+                {sections.map((sec, i) => (
+                  <div key={`${at}:${i}`} className="overflow-hidden rounded-md border border-border">
+                    <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-2 py-1">
+                      <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-muted-foreground">
+                        {sec.path}
+                        {sec.kind === "context" && sec.startLine !== null ? `:${sec.startLine}` : ""}
+                      </span>
+                      {sec.kind === "added" ? <Chip tone="accent">changed in this PR</Chip> : <Chip>existing code</Chip>}
+                    </div>
+                    <RenderBoundary fallback={<pre className="overflow-x-auto p-2 font-mono text-[11px]">{sec.code}</pre>}>
+                      {sec.kind === "added" ? (
+                        <Diff patch={normalizeHunks(sec.code)} path={sec.path} />
+                      ) : (
+                        <SourceCode content={sec.code} path={sec.path} />
+                      )}
+                    </RenderBoundary>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="flex items-center justify-between gap-2 border-t border-border px-6 py-3">
+            <Button variant="outline" disabled={at === 0} onClick={() => go(at - 1)}>
+              <Icon name="ChevronLeft" className="size-4" /> {at > 0 ? steps[at - 1].title : "Previous"}
+            </Button>
+            <span className="hidden text-[11px] text-muted-foreground sm:inline">← → to move between slides</span>
+            <Button disabled={at >= last} onClick={() => go(at + 1)}>
+              {at < last ? steps[at + 1].title : "Done"} <Icon name="ChevronRight" className="size-4" />
+            </Button>
+          </div>
         </div>
       )}
     </div>
   );
+}
+
+/** Catches a renderer throwing on bad input (e.g. a malformed hunk) so one section can't take down the view. */
+class RenderBoundary extends Component<{ fallback: ReactNode; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
+
+/**
+ * Agent-written hunks often carry wrong "@@ -a,b +c,d @@" counts or unprefixed
+ * lines, which the diff renderer rejects ("Line doesnt exist"). Recount every
+ * hunk header from its body and prefix bare lines as context.
+ */
+function normalizeHunks(code: string): string {
+  const lines = code.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n");
+  const header: string[] = [];
+  let i = 0;
+  while (i < lines.length && !lines[i].startsWith("@@") && /^(diff --git|index |--- |\+\+\+ |new file|deleted file|similarity|rename )/.test(lines[i])) {
+    header.push(lines[i]);
+    i++;
+  }
+  type Hunk = { oldStart: number; newStart: number; tail: string; body: string[] };
+  const hunks: Hunk[] = [];
+  for (; i < lines.length; i++) {
+    const line = lines[i];
+    const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
+    if (m !== null) {
+      hunks.push({ oldStart: Number(m[1]), newStart: Number(m[2]), tail: m[3], body: [] });
+      continue;
+    }
+    if (hunks.length === 0) hunks.push({ oldStart: 1, newStart: 1, tail: "", body: [] });
+    const cur = hunks[hunks.length - 1];
+    if (line.startsWith("\\")) cur.body.push(line);
+    else if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ")) cur.body.push(line);
+    else cur.body.push(` ${line}`);
+  }
+  const out = [...header];
+  for (const h of hunks) {
+    const oldCount = h.body.filter((l) => l.startsWith(" ") || l.startsWith("-")).length;
+    const newCount = h.body.filter((l) => l.startsWith(" ") || l.startsWith("+")).length;
+    out.push(`@@ -${oldCount === 0 ? Math.max(0, h.oldStart - 1) : h.oldStart},${oldCount} +${newCount === 0 ? Math.max(0, h.newStart - 1) : h.newStart},${newCount} @@${h.tail}`, ...h.body);
+  }
+  return `${out.join("\n")}\n`;
 }
 
 // ------------------------------------------------------- files: tree + diff

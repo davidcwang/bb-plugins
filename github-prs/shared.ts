@@ -318,6 +318,8 @@ export const walkStepSchema = z.object({
   title: z.string(),
   /** Markdown explanation of this step. */
   body: z.string(),
+  /** One-sentence key idea of the slide. */
+  takeaway: z.string().nullable().default(null),
   /** Optional mermaid diagram (source, no fence) drawn under the body. */
   diagram: z.string().nullable().default(null),
   sections: z.array(walkSectionSchema),
