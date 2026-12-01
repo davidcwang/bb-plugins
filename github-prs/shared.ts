@@ -318,6 +318,8 @@ export const walkStepSchema = z.object({
   title: z.string(),
   /** Markdown explanation of this step. */
   body: z.string(),
+  /** Optional mermaid diagram (source, no fence) drawn under the body. */
+  diagram: z.string().nullable().default(null),
   sections: z.array(walkSectionSchema),
 });
 export type WalkStep = z.infer<typeof walkStepSchema>;

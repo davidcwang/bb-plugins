@@ -1442,6 +1442,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? `Get the authoritative diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`; read the surrounding pre-existing code in the checkout (note it may be on a different branch — prefer \`git -C <checkout> show origin/${detail.summary.baseRefName}:<path>\` or the files as they are for pre-existing context).`
         : `Get the authoritative diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\` (or \`git diff origin/${detail.summary.baseRefName}...HEAD\` in the worktree); read the surrounding pre-existing code in the PR-head worktree named above.`,
       `Structure: 5–12 steps, each one concept — e.g. "the data model this builds on", "where requests enter", "the new store", "how the pieces connect", "edge cases and tests". Each step has: a title; a markdown body (plain language, 3–8 sentences, say WHY the piece exists); and 1–3 code sections. A section is { path, kind, code, startLine }: kind "context" = PRE-EXISTING code shown for understanding — pass the plain source text exactly as in the file with its real starting line number; kind "added" = code THIS PR changes — pass the relevant unified diff hunk(s) for that file (with the @@ header) so additions and removals are highlighted. Never mislabel: if the code is not part of this PR's diff it is "context".`,
+      `Diagrams: give a step a "diagram" (mermaid source, no fence) when a picture explains it better than prose — the components the change touches and how they connect (flowchart), a request or message flow across services/functions (sequenceDiagram), a data model or schema change (erDiagram/classDiagram), or a lifecycle (stateDiagram-v2). Aim for an overview diagram in the first or second step and 2–4 diagrams overall; skip them where they'd only restate the code. Keep each small (≤ 15 nodes), label nodes with the real names from the code, and mark what this PR adds or changes (e.g. classDef added fill:#2e7d32,color:#fff, or "(new)" in the label). Use plain alphanumeric node ids and quote labels containing punctuation: A["store.Put()"].`,
       `Publish once with ghpr_publish_walkthrough (title + steps), then reply here with one line and stop. The reviewer steps through it in the PR panel.`,
     ].join("\n\n");
     try {
@@ -2020,6 +2021,12 @@ export default async function plugin(bb: BbPluginApi) {
           z.object({
             title: z.string().min(1).max(200),
             body: z.string().min(1).max(8000),
+            diagram: z
+              .string()
+              .max(6000)
+              .nullable()
+              .default(null)
+              .describe("Optional mermaid source (no ``` fence): flowchart, sequenceDiagram, classDiagram, erDiagram, or stateDiagram-v2."),
             sections: z
               .array(
                 z.object({

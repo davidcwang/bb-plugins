@@ -20,6 +20,7 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import { PatchDiff } from "@pierre/diffs/react";
+import mermaid from "mermaid";
 import type { rpcContract } from "./server";
 import {
   CHANGED,
@@ -2989,6 +2990,89 @@ function CommentCard({
 
 // ---------------------------------------------------------- walkthrough
 
+// ---- mermaid diagrams (walkthrough steps) ----
+
+let mermaidMode: "dark" | "light" | null = null;
+let mermaidSeq = 0;
+const mermaidSvgCache = new Map<string, string>();
+
+function MermaidDiagram({ source }: { source: string }) {
+  const dark = useCodeTheme().mode === "dark";
+  const cacheKey = `${dark ? "d" : "l"}:${source}`;
+  const [svg, setSvg] = useState<string | null>(() => mermaidSvgCache.get(cacheKey) ?? null);
+  const [error, setError] = useState<string | null>(null);
+  const [showSource, setShowSource] = useState(false);
+  useEffect(() => {
+    const hit = mermaidSvgCache.get(cacheKey);
+    if (hit !== undefined) {
+      setSvg(hit);
+      setError(null);
+      return;
+    }
+    let cancelled = false;
+    const mode = dark ? "dark" : "light";
+    if (mermaidMode !== mode) {
+      mermaidMode = mode;
+      mermaid.initialize({
+        startOnLoad: false,
+        securityLevel: "strict",
+        theme: dark ? "dark" : "default",
+        themeVariables: { background: "transparent", fontSize: "14px" },
+        fontFamily: getComputedStyle(document.body).fontFamily || "ui-sans-serif, system-ui, sans-serif",
+        htmlLabels: false,
+        markdownAutoWrap: false,
+        flowchart: { htmlLabels: false, wrappingWidth: 400 },
+      });
+    }
+    const id = `ghpr-mmd-${++mermaidSeq}`;
+    mermaid
+      .render(id, source)
+      .then(
+        (r) => {
+          mermaidSvgCache.set(cacheKey, r.svg);
+          if (!cancelled) {
+            setSvg(r.svg);
+            setError(null);
+          }
+        },
+        (cause) => {
+          if (!cancelled) setError(describe(cause));
+        },
+      )
+      .finally(() => document.getElementById(`d${id}`)?.remove());
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, dark, source]);
+  return (
+    <div className="overflow-hidden rounded-md border border-border">
+      <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-2 py-1">
+        <Icon name="Workflow" className="size-3.5 text-muted-foreground" />
+        <span className="flex-1 text-[11px] text-muted-foreground">Diagram</span>
+        <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={() => setShowSource((v) => !v)}>
+          {showSource ? "Hide source" : "Source"}
+        </Button>
+      </div>
+      {error !== null ? (
+        <div className="space-y-1 p-2">
+          <p className="text-[11px] text-destructive">Diagram didn't render: {error}</p>
+          <pre className="overflow-x-auto whitespace-pre font-mono text-[11px]">{source}</pre>
+        </div>
+      ) : svg === null ? (
+        <div className="flex items-center gap-2 p-3 text-xs text-muted-foreground">
+          <Icon name="Loader" className="size-3.5 animate-spin" />
+          Drawing diagram…
+        </div>
+      ) : (
+        <div className="flex justify-center overflow-x-auto p-3 [&_svg]:h-auto [&_svg]:max-w-full" dangerouslySetInnerHTML={{ __html: svg }} />
+      )}
+      {showSource && error === null && (
+        <pre className="overflow-x-auto whitespace-pre border-t border-border bg-muted/20 p-2 font-mono text-[11px]">{source}</pre>
+      )}
+    </div>
+  );
+}
+
 function WalkthroughView({
   walkthrough,
   onRun,
@@ -3100,6 +3184,7 @@ function WalkthroughView({
               {step + 1}. {current.title}
             </h3>
             <Markdown content={current.body} className="text-sm" />
+            {(current.diagram ?? null) !== null && <MermaidDiagram key={step} source={current.diagram ?? ""} />}
             {current.sections.map((sec, i) => (
               <div key={i} className="overflow-hidden rounded-md border border-border">
                 <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-2 py-1">
