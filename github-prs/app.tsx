@@ -30,6 +30,7 @@ import {
   type Finding,
   type FindingRef,
   type FixNote,
+  type Fix,
   type Assessment,
   commentTarget,
   describeTarget,
@@ -728,6 +729,96 @@ function FixFiles({ patch, notes, storageKey }: { patch: string; notes: FixNote[
   );
 }
 
+/** The Proposed fix tab: status and actions on top, files + notes, actions repeated at the bottom. */
+function FixPanel({
+  rpc,
+  refObj,
+  item,
+  fix,
+  onChanged,
+  onError,
+  onDiscuss,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  item: string;
+  fix: Fix;
+  onChanged: () => void;
+  onError: (message: string) => void;
+  onDiscuss?: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [applied, setApplied] = useState<string | null>(null);
+  const act = (label: string, work: () => Promise<unknown>) => {
+    setBusy(label);
+    work()
+      .then(onChanged)
+      .catch((cause) => onError(describe(cause)))
+      .finally(() => setBusy(null));
+  };
+  const apply = () =>
+    act("apply", () =>
+      rpc.call("fix_apply", { ref: refObj, item }).then((r) => {
+        setApplied(r.detail);
+        if (!r.applied) onError(`The patch did not apply: ${r.detail}`);
+      }),
+    );
+  const regenerate = () => act("fix", () => rpc.call("fix_start", { ref: refObj, item, guidance: "" }));
+  const ready = fix.status === "ready";
+  const actions = (
+    <div className="flex flex-wrap items-center gap-2">
+      {ready && (
+        <Button size="sm" disabled={busy !== null} onClick={apply}>
+          {busy === "apply" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
+          Apply locally
+        </Button>
+      )}
+      {fix.status !== "pending" && (
+        <Button variant="outline" size="sm" disabled={busy !== null} onClick={regenerate}>
+          <Icon name="RefreshCw" className="size-3.5" />
+          {fix.status === "failed" ? "Retry" : "Regenerate"}
+        </Button>
+      )}
+      {onDiscuss !== undefined && fix.status !== "pending" && (
+        <Button variant="outline" size="sm" onClick={onDiscuss}>
+          <Icon name="MessagesSquare" className="size-3.5" />
+          Revise in discussion
+        </Button>
+      )}
+      <div className="flex-1" />
+      {fix.status !== "pending" && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="text-muted-foreground"
+          disabled={busy !== null}
+          onClick={() => act("discard", () => rpc.call("fix_discard", { ref: refObj, item }))}
+        >
+          Discard fix
+        </Button>
+      )}
+    </div>
+  );
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        {fix.status === "pending" && <Spinner label="Generating a fix — reading the code and checking the patch applies…" />}
+        {fix.status === "ready" && <Chip tone="accent">ready to apply</Chip>}
+        {fix.status === "applied" && <Chip tone="good">applied {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
+        {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
+      </div>
+      {fix.error !== null && <p className="text-xs text-destructive">{fix.error}</p>}
+      {fix.summary !== "" && <Markdown content={fix.summary} className="text-sm" />}
+      {fix.status !== "pending" && actions}
+      {applied !== null && (
+        <pre className="whitespace-pre-wrap rounded-md border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">{applied}</pre>
+      )}
+      {fix.patch !== "" && <FixFiles patch={fix.patch} notes={fix.notes} storageKey={`ghpr:${prKey(refObj)}:fix:${item}`} />}
+      {fix.patch !== "" && fix.status !== "pending" && actions}
+    </div>
+  );
+}
+
 /** Reply drafting + posting + fix proposal for one item (review thread or issue comment). */
 function ItemWorkbench({
   rpc,
@@ -741,6 +832,8 @@ function ItemWorkbench({
   onError,
   onDiscuss,
   discussButton,
+  hideFix = false,
+  onFixStarted,
 }: {
   rpc: Rpc;
   refObj: PrRef;
@@ -757,6 +850,9 @@ function ItemWorkbench({
   onDiscuss?: () => void;
   /** Shows a Discuss button at the start of the action row, as on finding cards. */
   discussButton?: { busy: boolean; active: boolean; started: boolean };
+  /** The proposed fix is shown elsewhere (the card's Proposed fix tab), not under the reply box. */
+  hideFix?: boolean;
+  onFixStarted?: () => void;
 }) {
   const [text, setText] = useState(state.draft ?? "");
   const [guidance, setGuidance] = useState("");
@@ -867,22 +963,15 @@ function ItemWorkbench({
             variant="outline"
             size="sm"
             disabled={busy !== null}
-            onClick={() => act("fix", () => rpc.call("fix_start", { ref: refObj, item, guidance }))}
+            onClick={() => {
+              onFixStarted?.();
+              act("fix", () => rpc.call("fix_start", { ref: refObj, item, guidance }));
+            }}
           >
             <Icon name="Code" className="size-3.5" />
             Propose fix
           </Button>
         )}
-        <Button
-          size="sm"
-          disabled={text.trim() === "" || busy !== null}
-          onClick={() =>
-            act("post", () => rpc.call("reply_post", { ref: refObj, item, body: text, replyTo, resolve: null }).then(() => setText("")))
-          }
-        >
-          {busy === "post" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
-          Post
-        </Button>
         {resolveId !== null && (
           <Button
             size="sm"
@@ -897,8 +986,18 @@ function ItemWorkbench({
             Post &amp; resolve
           </Button>
         )}
+        <Button
+          size="sm"
+          disabled={text.trim() === "" || busy !== null}
+          onClick={() =>
+            act("post", () => rpc.call("reply_post", { ref: refObj, item, body: text, replyTo, resolve: null }).then(() => setText("")))
+          }
+        >
+          {busy === "post" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
+          Post
+        </Button>
       </div>
-      {fix !== null && (
+      {fix !== null && !hideFix && (
         <div className="rounded-md border border-border bg-muted/30">
           <div className="flex items-center gap-2 px-2.5 py-2 text-xs font-medium">
             <button type="button" onClick={() => setFixOpen((o) => !o)} className="inline-flex items-center gap-1.5">
@@ -2547,6 +2646,9 @@ function CommentCard({
   discussActive: boolean;
 }) {
   const [reactBusy, setReactBusy] = useState(false);
+  const fix = entry.state.fix;
+  const [cardTab, setCardTab] = useRemembered<"context" | "fix">(`ghpr:${prKey(refObj)}:cardtab:${entry.item}`, "context");
+  const tab = cardTab === "fix" && fix !== null ? "fix" : "context";
   const a = entry.state.assessment;
   const t = entry.thread;
   const comments = t !== null ? t.comments : entry.comment !== null ? [entry.comment] : [];
@@ -2608,6 +2710,47 @@ function CommentCard({
             )}
           </div>
         </div>
+        <div className="flex items-center gap-1 border-b border-border">
+          {(
+            [
+              ["context", "Context", true],
+              ["fix", "Proposed fix", fix !== null],
+            ] as Array<["context" | "fix", string, boolean]>
+          ).map(([id, label, enabled]) => (
+            <button
+              key={id}
+              type="button"
+              disabled={!enabled}
+              title={enabled ? undefined : canFix && t !== null ? "No fix yet — use Propose fix below" : "No proposed fix for this comment"}
+              onClick={() => setCardTab(id)}
+              className={cn(
+                "-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-xs transition-colors",
+                tab === id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground",
+                enabled ? "hover:text-foreground" : "cursor-not-allowed opacity-40",
+              )}
+            >
+              <Icon name={id === "context" ? "FileText" : "Code"} className="size-3.5" />
+              {label}
+              {id === "fix" && fix?.status === "pending" && <Icon name="Loader" className="size-3 animate-spin" />}
+              {id === "fix" && fix?.status === "ready" && <span className="size-1.5 rounded-full bg-primary" />}
+              {id === "fix" && fix?.status === "applied" && <Icon name="Check" className="size-3 text-green-600 dark:text-green-400" />}
+              {id === "fix" && fix?.status === "failed" && <span className="size-1.5 rounded-full bg-destructive" />}
+            </button>
+          ))}
+        </div>
+        {tab === "fix" && fix !== null && (
+          <FixPanel
+            rpc={rpc}
+            refObj={refObj}
+            item={entry.item}
+            fix={fix}
+            onChanged={onChanged}
+            onError={onError}
+            onDiscuss={() => onDiscuss(entry.item, entry.path === null ? `${entry.author}'s comment` : commentWhere(entry))}
+          />
+        )}
+        {tab === "context" && (
+          <div className="space-y-2">
         {a !== null ? (
           <Markdown content={a.explanation} className="text-sm" />
         ) : (
@@ -2645,7 +2788,12 @@ function CommentCard({
             </CommentBody>
           ))}
         </div>
+          </div>
+        )}
+        <div className="border-t border-border pt-2 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Your reply</div>
         <ItemWorkbench
+          hideFix
+          onFixStarted={() => setCardTab("fix")}
           rpc={rpc}
           refObj={refObj}
           item={entry.item}
