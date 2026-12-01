@@ -844,6 +844,46 @@ function FixPanel({
   );
 }
 
+/** "Update from discussion": the item's discussion rewrites the comment (and its position) from the conversation. */
+function SyncFromDiscussionButton({
+  rpc,
+  refObj,
+  item,
+  state,
+  label,
+  onRequested,
+  onChanged,
+  onError,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  item: string;
+  state: ItemState;
+  label: string;
+  /** Called on click, so the editor takes the next draft even if you've typed in it. */
+  onRequested: () => void;
+  onChanged: () => void;
+  onError: (message: string) => void;
+}) {
+  if (state.discussThreadId === null) return null;
+  const syncing = state.draftStatus === "pending" && state.draftThreadId === state.discussThreadId;
+  return (
+    <Button
+      variant="outline"
+      size="sm"
+      disabled={syncing}
+      aria-label="Ask this comment's discussion to rewrite it from where the conversation ended up"
+      onClick={() => {
+        onRequested();
+        rpc.call("discuss_sync", { ref: refObj, item }).then(onChanged, (c) => onError(describe(c)));
+      }}
+    >
+      <Icon name={syncing ? "Loader" : "RefreshCw"} className={cn("size-3.5", syncing && "animate-spin")} />
+      {syncing ? "Updating from discussion…" : label}
+    </Button>
+  );
+}
+
 /** Reply drafting + posting + fix proposal for one item (review thread or issue comment). */
 function ItemWorkbench({
   rpc,
@@ -885,10 +925,12 @@ function ItemWorkbench({
   const [busy, setBusy] = useState<string | null>(null);
   const [fixOpen, setFixOpen] = useState(true);
   const lastDraft = useRef(state.draft);
-  // Adopt a newly arrived AI draft unless the user has typed something else.
+  const adoptNext = useRef(false);
+  // Adopt a newly arrived AI draft unless the user has typed something else (or asked for it explicitly).
   useEffect(() => {
     if (state.draft !== lastDraft.current) {
-      if (text === "" || text === lastDraft.current) setText(state.draft ?? "");
+      if (adoptNext.current || text === "" || text === lastDraft.current) setText(state.draft ?? "");
+      adoptNext.current = false;
       lastDraft.current = state.draft;
     }
   }, [state.draft, text]);
@@ -961,6 +1003,18 @@ function ItemWorkbench({
             />
             {discussButton.started ? "Resume discussion" : "Discuss"}
           </Button>
+        )}
+        {discussButton !== undefined && (
+          <SyncFromDiscussionButton
+            rpc={rpc}
+            refObj={refObj}
+            item={item}
+            state={state}
+            label="Draft from discussion"
+            onRequested={() => (adoptNext.current = true)}
+            onChanged={onChanged}
+            onError={onError}
+          />
         )}
         <Button
           variant="outline"
@@ -1619,9 +1673,11 @@ function FindingCard({
   const [text, setText] = useState(state.draft ?? "");
   const [busy, setBusy] = useState(false);
   const lastDraft = useRef(state.draft);
+  const adoptNext = useRef(false);
   useEffect(() => {
     if (state.draft !== lastDraft.current) {
-      if (text === "" || text === lastDraft.current) setText(state.draft ?? "");
+      if (adoptNext.current || text === "" || text === lastDraft.current) setText(state.draft ?? "");
+      adoptNext.current = false;
       lastDraft.current = state.draft;
     }
   }, [state.draft, text]);
@@ -1755,6 +1811,16 @@ function FindingCard({
                   <Icon name={discussBusy ? "Loader" : "MessagesSquare"} className={cn("size-3.5", discussBusy && "animate-spin")} />
                   {state.discussThreadId !== null ? "Resume discussion" : "Discuss"}
                 </Button>
+                <SyncFromDiscussionButton
+                  rpc={rpc}
+                  refObj={refObj}
+                  item={item}
+                  state={state}
+                  label="Update from discussion"
+                  onRequested={() => (adoptNext.current = true)}
+                  onChanged={onChanged}
+                  onError={onError}
+                />
                 <div className="flex-1" />
                 {finding.status === "posted" ? null : finding.status === "open" ? (
                   <Button

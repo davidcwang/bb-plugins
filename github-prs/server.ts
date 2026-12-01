@@ -132,6 +132,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ url: z.string(), where: z.string() }),
   },
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
+  discuss_sync: { input: z.object({ ref: prRefSchema, item: z.string() }), output: itemStateSchema },
   finding_set_target: {
     input: z.object({
       ref: prRefSchema,
@@ -1369,6 +1370,22 @@ export default async function plugin(bb: BbPluginApi) {
     await spawnWorker(`Explain fix: ${key}`, prompt, { ghprKind: "annotate", ghprPr: key, ghprItem: item });
   }
 
+  /** Ask an item's discussion thread to rewrite the comment (and its position) from where the conversation ended up. */
+  async function syncFromDiscussion(ref: PrRef, item: string): Promise<ItemState> {
+    const state = await readState(ref);
+    const threadId = state.items[item]?.discussThreadId ?? null;
+    if (threadId === null) throw new Error("Start a discussion on this comment first.");
+    const isFinding = item.startsWith("f:");
+    const text = isFinding
+      ? `Update this finding's review comment so it reflects where our discussion has ended up. Call ghpr_update_finding (item ${JSON.stringify(item)}) with "comment" — the comment ready to post, in the reviewer's voice — and, if the discussion moved where it belongs, "target" { path, startLine, endLine } on head-side lines of the PR diff. Also update priority, severity, title, or explanation if our conclusions changed them. If ghpr_update_finding isn't available to you, publish the comment with ghpr_publish_draft instead and say which lines it should attach to. Then reply with one line saying what changed.`
+      : `Draft my reply to this comment so it reflects where our discussion has ended up: call ghpr_publish_draft (item ${JSON.stringify(item)}) with the reply in past tense — what was right or wrong about the comment and what was done. Then reply with one line saying what changed.`;
+    await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text, mentions: [] }] });
+    return mutateItem(ref, item, (it) => {
+      it.draftStatus = "pending";
+      it.draftThreadId = threadId;
+    });
+  }
+
   async function startLocate(ref: PrRef): Promise<ReviewState> {
     const detail = await getDetail(ref);
     const key = prKey(ref);
@@ -2177,6 +2194,11 @@ export default async function plugin(bb: BbPluginApi) {
           x.draftStatus = "ready";
         }
       });
+    } else if (kind === "discuss" && it.draftStatus === "pending" && it.draftThreadId === threadId) {
+      // "Update from discussion" ended without publishing: keep the existing text.
+      await mutateItem(ref, item, (x) => {
+        x.draftStatus = x.draft === null ? "failed" : "ready";
+      });
     } else if (kind === "fix" && it.fix?.status === "pending" && it.fix.threadId === threadId) {
       await mutateItem(ref, item, (x) => {
         if (x.fix !== null) {
@@ -2306,6 +2328,7 @@ export default async function plugin(bb: BbPluginApi) {
       }),
     finding_post: ({ ref, findingId, body, target }) => postFinding(ref, findingId, body, target),
     walkthrough_start: (ref) => startWalkthrough(ref),
+    discuss_sync: ({ ref, item }) => syncFromDiscussion(ref, item),
     finding_set_target: async ({ ref, findingId, target }) => {
       await mutateReview(ref, (r) => {
         const f = r.findings.find((x) => x.id === findingId);
