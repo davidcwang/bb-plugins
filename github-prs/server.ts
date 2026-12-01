@@ -134,6 +134,7 @@ export const rpcContract = defineRpcContract({
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
   finding_locate: { input: prRefSchema, output: reviewStateSchema },
   comments_analyze: { input: prRefSchema, output: analysisStateSchema },
+  fix_annotate: { input: z.object({ ref: prRefSchema, item: z.string() }), output: z.object({ ok: z.literal(true) }) },
   file_at_head: {
     input: z.object({ ref: prRefSchema, path: z.string().min(1) }),
     output: z.object({ content: z.string().nullable(), error: z.string().nullable() }),
@@ -1333,6 +1334,24 @@ export default async function plugin(bb: BbPluginApi) {
     return (await readState(ref)).analysis ?? emptyAnalysis();
   }
 
+  /** Add per-change notes to an existing proposed fix, without changing the patch. */
+  async function startAnnotate(ref: PrRef, item: string): Promise<void> {
+    const detail = await getDetail(ref);
+    const fix = detail.items[item]?.fix ?? null;
+    if (fix === null || fix.patch === "") throw new Error("No proposed fix on this comment.");
+    const key = prKey(ref);
+    const worktree = await ensureWorktree(ref, detail.summary);
+    const prompt = [
+      `A fix was proposed for one review comment on GitHub PR ${key}. Explain it change by change.`,
+      prContextText(detail, worktree),
+      threadContextText(detail, item),
+      `Fix summary: ${fix.summary}`,
+      `The patch (do NOT change it):\n\n\`\`\`diff\n${fix.patch.slice(0, 60_000)}\n\`\`\``,
+      `Publish with ONE ghpr_publish_fix_notes call (item ${JSON.stringify(item)}): one inline note per meaningful change — { path, startLine, endLine, note } with line numbers on the NEW (patched) side of that file's hunk (count from the hunk header's +start), saying in one or two sentences what that change does and why, like a code-review comment on those lines. Then reply with one line and stop. Never edit files or post to GitHub.`,
+    ].join("\n\n");
+    await spawnWorker(`Explain fix: ${key}`, prompt, { ghprKind: "annotate", ghprPr: key, ghprItem: item });
+  }
+
   async function startLocate(ref: PrRef): Promise<ReviewState> {
     const detail = await getDetail(ref);
     const key = prKey(ref);
@@ -1590,8 +1609,8 @@ export default async function plugin(bb: BbPluginApi) {
             note: z.string().min(1).max(2000),
           }),
         )
-        .max(30)
-        .default([]),
+        .min(1)
+        .max(30),
     }),
     async execute({ item, summary, patch, notes }, { threadId }) {
       try {
@@ -1748,6 +1767,30 @@ export default async function plugin(bb: BbPluginApi) {
     endLine: z.number().int().positive(),
     note: z.string().min(1).max(2000),
   });
+  bb.agents.registerTool({
+    name: "ghpr_publish_fix_notes",
+    description: "Attach per-change inline notes to the proposed fix on the PR comment this thread is working on (item id from your prompt). The patch itself is unchanged.",
+    presentation: { label: { pending: "Explaining proposed fix", completed: "Explained proposed fix" } },
+    parameters: z.object({ item: z.string(), notes: z.array(refInput).min(1).max(30) }),
+    async execute({ item, notes }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR comment.");
+        const ref = parseKey(meta.ghprPr);
+        const itemId = typeof meta.ghprItem === "string" ? meta.ghprItem : item;
+        let found = false;
+        await mutateItem(ref, itemId, (it) => {
+          if (it.fix === null) return;
+          found = true;
+          it.fix.notes = notes.map((n) => ({ ...n, endLine: Math.max(n.endLine, n.startLine) }));
+        });
+        return found ? `Attached ${notes.length} note(s) to the proposed fix.` : toolError("That comment has no proposed fix any more.");
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
   bb.agents.registerTool({
     name: "ghpr_set_assessments",
     description: "Publish the priority, kind, verdict, explanation, and code locations for each review comment on the PR this thread is analyzing.",
@@ -1913,6 +1956,14 @@ export default async function plugin(bb: BbPluginApi) {
         skills: [],
         instructions:
           "You are a read-only PR review worker. Report findings only with one ghpr_report_findings call; never edit files, never run git write commands, never post to GitHub. The reviewer triages everything in the PR panel.",
+      };
+    }
+    if (kind === "annotate") {
+      return {
+        tools: ["ghpr_publish_fix_notes"],
+        skills: [],
+        instructions:
+          "You are a read-only worker explaining an existing patch. Publish notes with one ghpr_publish_fix_notes call; never change the patch, edit files, or post to GitHub.",
       };
     }
     if (kind === "assess") {
@@ -2141,6 +2192,10 @@ export default async function plugin(bb: BbPluginApi) {
     walkthrough_start: (ref) => startWalkthrough(ref),
     finding_locate: (ref) => startLocate(ref),
     comments_analyze: (ref) => startAnalysis(ref),
+    fix_annotate: async ({ ref, item }) => {
+      await startAnnotate(ref, item);
+      return { ok: true as const };
+    },
     file_at_head: ({ ref, path }) => fileAtHead(ref, path),
     files_at_head: async ({ ref, paths }) => ({ files: await filesAtHead(ref, paths) }),
     pr_hide: async ({ ref, hidden }) => ({ hidden: await setHidden(ref, hidden) }),
@@ -2222,6 +2277,17 @@ export default async function plugin(bb: BbPluginApi) {
             const show = input.options.show === true;
             await setHidden(ref, !show);
             return { exitCode: 0, stdout: `${show ? "Unhid" : "Hid"} ${prKey(ref)}.\n` };
+          },
+        }),
+        annotate: cliCommand({
+          summary: "Add per-change notes to a comment's existing proposed fix",
+          positionals: [
+            { name: "pr", description: "owner/repo#number", required: true },
+            { name: "item", description: "Comment item id (review thread id or ic:<id>)", required: true },
+          ],
+          async run(input) {
+            await startAnnotate(parseKey(input.positionals.pr), input.positionals.item);
+            return { exitCode: 0, stdout: "Annotating the proposed fix; notes appear in the Proposed fix tab.\n" };
           },
         }),
         analyze: cliCommand({

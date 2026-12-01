@@ -719,11 +719,6 @@ function FixFiles({ patch, notes, storageKey }: { patch: string; notes: FixNote[
             }}
           />
         </div>
-        {fileNotes.length === 0 && notes.length === 0 && (
-          <p className="border-t border-border px-3 py-1 text-[10px] text-muted-foreground">
-            This fix was proposed before per-change notes existed — Regenerate to get them.
-          </p>
-        )}
       </div>
     </div>
   );
@@ -749,6 +744,10 @@ function FixPanel({
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [applied, setApplied] = useState<string | null>(null);
+  const [annotating, setAnnotating] = useState(false);
+  useEffect(() => {
+    if (fix.notes.length > 0) setAnnotating(false);
+  }, [fix.notes.length]);
   const act = (label: string, work: () => Promise<unknown>) => {
     setBusy(label);
     work()
@@ -809,6 +808,32 @@ function FixPanel({
       </div>
       {fix.error !== null && <p className="text-xs text-destructive">{fix.error}</p>}
       {fix.summary !== "" && <Markdown content={fix.summary} className="text-sm" />}
+      {fix.patch !== "" && fix.notes.length === 0 && fix.status !== "pending" && (
+        <div className="flex flex-wrap items-center gap-2 rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+          <Icon name="MessageSquare" className="size-3.5" />
+          <span className="min-w-0 flex-1">
+            {annotating
+              ? "Adding notes that explain each change — they'll appear on the diff below."
+              : "This fix has no notes explaining its changes (it was proposed before notes existed)."}
+          </span>
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7 text-xs"
+            disabled={annotating}
+            onClick={() => {
+              setAnnotating(true);
+              rpc.call("fix_annotate", { ref: refObj, item }).catch((cause) => {
+                setAnnotating(false);
+                onError(describe(cause));
+              });
+            }}
+          >
+            <Icon name={annotating ? "Loader" : "Bot"} className={cn("size-3.5", annotating && "animate-spin")} />
+            {annotating ? "Adding notes…" : "Add notes"}
+          </Button>
+        </div>
+      )}
       {fix.status !== "pending" && actions}
       {applied !== null && (
         <pre className="whitespace-pre-wrap rounded-md border border-border bg-muted/30 px-3 py-2 text-[11px] text-muted-foreground">{applied}</pre>
