@@ -1420,8 +1420,9 @@ function FindingPager({
     ["Posted", sorted.filter((f) => f.status === "posted")],
     ["Dismissed", sorted.filter((f) => f.status === "dismissed")],
   ];
+  const number = new Map(sorted.map((f, i) => [f.id, i + 1]));
   const label = (f: Finding) =>
-    `${f.priority.toUpperCase()} · ${f.title} — ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`}${f.confidence === "plausible" ? " (unverified)" : ""}`;
+    `#${number.get(f.id)} ${f.priority.toUpperCase()} · ${f.title} — ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`}${f.confidence === "plausible" ? " (unverified)" : ""}`;
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2">
@@ -1819,13 +1820,16 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
       group: "comment" as const,
       option: `${mark(`ic:${c.id}`)}${c.author}: ${short(c.body)}`,
     }));
-    const fromFindings = (detail?.review.findings ?? [])
-      .filter((f) => f.status !== "dismissed")
-      .map((f) => ({
+    // Same numbering and order as the Review tab's dropdown.
+    const ordered = sortFindings(detail?.review.findings ?? []);
+    const fromFindings = ordered
+      .map((f, i) => ({ f, n: i + 1 }))
+      .filter(({ f }) => f.status !== "dismissed")
+      .map(({ f, n }) => ({
         item: `f:${f.id}`,
         label: `${f.path}${f.line === null ? "" : `:${f.line}`}`,
         group: "finding" as const,
-        option: `${mark(`f:${f.id}`)}[${f.severity}] ${f.path}${f.line === null ? "" : `:${f.line}`} — ${short(f.title)}`,
+        option: `${mark(`f:${f.id}`)}#${n} ${f.priority.toUpperCase()} ${f.severity}${f.confidence === "plausible" ? " (unverified)" : ""} · ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`} — ${short(f.title)}`,
       }));
     return [...fromThreads, ...fromComments, ...fromFindings];
   }, [detail]);
