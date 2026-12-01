@@ -1384,11 +1384,15 @@ function FindingPager({
   refObj,
   findings,
   render,
+  selectedId,
+  setSelectedId,
 }: {
   rpc: Rpc;
   refObj: PrRef;
   findings: Finding[];
   render: (f: Finding) => ReactNode;
+  selectedId: string | null;
+  setSelectedId: (id: string) => void;
 }) {
   const sorted = useMemo(() => sortFindings(findings), [findings]);
   // Warm every "where to look" file up front so switching locations is instant.
@@ -1407,7 +1411,6 @@ function FindingPager({
       () => undefined,
     );
   }, [pathsKey, prKey(refObj)]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [selectedId, setSelectedId] = useRemembered<string | null>(`ghpr:${prKey(refObj)}:finding`, null);
   const selected = sorted.find((f) => f.id === selectedId) ?? sorted[0];
   const index = sorted.findIndex((f) => f.id === selected?.id);
   if (selected === undefined) return null;
@@ -1657,6 +1660,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
     [setSavedDiscuss],
   );
   const [discussBusy, setDiscussBusy] = useState<string | null>(null);
+  const [selectedFinding, setSelectedFindingState] = useRemembered<string | null>(`ghpr:${prKey(refObj)}:finding`, null);
   const splitRef = useRef<HTMLDivElement | null>(null);
   const [paneWidth, setPaneWidth] = useState<number>(() => {
     const saved = Number(window.localStorage.getItem("ghpr:paneWidth"));
@@ -1693,11 +1697,28 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
       setDiscussBusy(item);
       rpc
         .call("discuss_open", { ref: refObj, item })
-        .then(({ threadId }) => setDiscuss({ item, threadId, label }))
+        .then(({ threadId }) => {
+          setDiscuss({ item, threadId, label });
+          if (item.startsWith("f:")) setSelectedFindingState(item.slice(2));
+        })
         .catch((cause) => setError(describe(cause)))
         .finally(() => setDiscussBusy(null));
     },
     [rpc, refObj.owner, refObj.repo, refObj.number], // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  // Picking a finding in the main view swaps an open discussion pane to that finding's thread, if it has one.
+  const selectFinding = useCallback(
+    (id: string) => {
+      setSelectedFindingState(id);
+      const item = `f:${id}`;
+      const threadId = detail?.items[item]?.discussThreadId ?? null;
+      const f = detail?.review.findings.find((x) => x.id === id);
+      if (discuss !== null && discuss.item !== item && threadId !== null && f !== undefined) {
+        setDiscuss({ item, threadId, label: `${f.path}${f.line === null ? "" : `:${f.line}`}` });
+      }
+    },
+    [detail, discuss, setDiscuss, setSelectedFindingState],
   );
 
   // Reopen the discussion that was open when you last left this PR.
@@ -2075,6 +2096,8 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
               rpc={rpc}
               refObj={refObj}
               findings={detail.review.findings}
+              selectedId={selectedFinding}
+              setSelectedId={selectFinding}
               render={(f) => (
                 <FindingCard
                   key={f.id}
