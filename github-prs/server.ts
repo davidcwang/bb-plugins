@@ -132,6 +132,23 @@ export const rpcContract = defineRpcContract({
     output: z.object({ url: z.string(), where: z.string() }),
   },
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
+  finding_set_target: {
+    input: z.object({
+      ref: prRefSchema,
+      findingId: z.string(),
+      target: z.object({ path: z.string(), startLine: z.number(), endLine: z.number() }).nullable(),
+    }),
+    output: z.object({ ok: z.literal(true) }),
+  },
+  finding_update_posted: {
+    input: z.object({
+      ref: prRefSchema,
+      findingId: z.string(),
+      body: z.string().min(1).max(60_000),
+      target: z.object({ path: z.string(), startLine: z.number(), endLine: z.number() }).nullable().default(null),
+    }),
+    output: z.object({ url: z.string(), where: z.string(), moved: z.boolean() }),
+  },
   finding_locate: { input: prRefSchema, output: reviewStateSchema },
   comments_analyze: { input: prRefSchema, output: analysisStateSchema },
   fix_annotate: { input: z.object({ ref: prRefSchema, item: z.string() }), output: z.object({ ok: z.literal(true) }) },
@@ -1204,7 +1221,7 @@ export default async function plugin(bb: BbPluginApi) {
         ? `Open by walking through the finding: the relevant code (read it at the PR head named above; \`gh pr diff ${detail.summary.number} --repo ${ref.owner}/${ref.repo}\` gives the changed lines), how confident you are the finding is real, what the counter-arguments are, and how severe it actually is. Keep the opening under ~300 words, specific, with file:line references.`
         : `Open by explaining the comment: what the reviewer is asking for, the relevant code (read it at the PR head named above), whether the comment is right, and the realistic options with their trade-offs. Keep the opening under ~300 words, specific, with file:line references.`,
       isFinding
-        ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). It lands in the finding's comment box in the PR panel, where the reviewer edits and posts it; never post to GitHub yourself, and never edit files.`
+        ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_update_finding (item ${JSON.stringify(item)}, "comment") — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). When the discussion changes where the comment belongs, also pass "target" { path, startLine, endLine } (head-side lines in the PR diff); when it changes how serious the finding is or what it is about, update priority, severity, title, explanation, or refs too. Changes land on the finding card, where the reviewer edits and posts it (or updates the already-posted comment); never post to GitHub yourself, and never edit files.`
         : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), verified with \`git apply --check\` against the author's working checkout first, with "notes" — one inline note per meaningful change on the new side of the patch saying what it does and why; publishing replaces the card's current proposed fix. Only edit files in the author's working checkout directly when the author explicitly asks you to in this conversation.`,
     ].join("\n\n");
     const threadId = await spawnWorker(`Discuss: ${key} ${isFinding ? "finding" : item.startsWith("ic:") ? "comment" : "thread"}`, prompt, {
@@ -1431,10 +1448,10 @@ export default async function plugin(bb: BbPluginApi) {
   // ---- file contents at the PR head (finding context viewer) ----
   const headShaCache = new Map<string, { sha: string; at: number }>();
   const fileCache = new Map<string, string>(); // `${sha}:${path}` -> content
-  async function headSha(ref: PrRef): Promise<string> {
+  async function headSha(ref: PrRef, fresh = false): Promise<string> {
     const key = prKey(ref);
     const hit = headShaCache.get(key);
-    if (hit !== undefined && Date.now() - hit.at < 60_000) return hit.sha;
+    if (!fresh && hit !== undefined && Date.now() - hit.at < 60_000) return hit.sha;
     const sha = (await gh(["api", `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`, "--jq", ".head.sha"])).trim();
     headShaCache.set(key, { sha, at: Date.now() });
     return sha;
@@ -1517,59 +1534,156 @@ export default async function plugin(bb: BbPluginApi) {
       (finding.refs ?? []).length > 0
         ? (finding.refs ?? [])
         : [{ path: finding.path, startLine: finding.line ?? 1, endLine: finding.line ?? 1 }];
-    const loc = target ?? locations.find((l) => commentTarget(detail.files, l).mode === "inline") ?? locations[0];
+    const loc =
+      target ?? finding.target ?? locations.find((l) => commentTarget(detail.files, l).mode === "inline") ?? locations[0];
     const planned = commentTarget(detail.files, loc);
     const repo = `repos/${ref.owner}/${ref.repo}`;
-    const sha = await headSha(ref);
+    const sha = await headSha(ref, true);
     const permalink = (t: CodeLocation) =>
       `https://github.com/${ref.owner}/${ref.repo}/blob/${sha}/${t.path}#L${t.startLine}${t.endLine > t.startLine ? `-L${t.endLine}` : ""}`;
     const reviewComment = async (fields: string[], text: string) =>
       z
-        .object({ html_url: z.string() })
+        .object({ html_url: z.string(), id: z.number() })
         .parse(
           JSON.parse(
             await gh(["api", `${repo}/pulls/${ref.number}/comments`, "--method", "POST", "-f", `body=${text}`, "-f", `commit_id=${sha}`, "-f", `path=${planned.path}`, ...fields]),
           ),
-        ).html_url;
+        );
 
-    let posted: { url: string; target: CommentTarget } | null = null;
+    let posted: { url: string; id: number; kind: "review" | "issue"; text: string; target: CommentTarget } | null = null;
     if (planned.mode === "inline") {
       try {
         const range =
           planned.endLine > planned.startLine
             ? ["-F", `start_line=${planned.startLine}`, "-f", "start_side=RIGHT"]
             : [];
-        posted = { url: await reviewComment(["-F", `line=${planned.endLine}`, "-f", "side=RIGHT", ...range], body), target: planned };
+        const r = await reviewComment(["-F", `line=${planned.endLine}`, "-f", "side=RIGHT", ...range], body);
+        posted = { url: r.html_url, id: r.id, kind: "review", text: body, target: planned };
       } catch (cause) {
         bb.log.warn(`inline comment on ${planned.path}:${planned.startLine}-${planned.endLine} failed: ${describe(cause)}`);
       }
     }
     if (posted === null && planned.mode !== "link") {
       try {
-        posted = {
-          url: await reviewComment(["-f", "subject_type=file"], `${permalink(loc)}\n\n${body}`),
-          target: { ...loc, mode: "file" },
-        };
+        const text = `${permalink(loc)}\n\n${body}`;
+        const r = await reviewComment(["-f", "subject_type=file"], text);
+        posted = { url: r.html_url, id: r.id, kind: "review", text, target: { ...loc, mode: "file" } };
       } catch (cause) {
         bb.log.warn(`file comment on ${planned.path} failed: ${describe(cause)}`);
       }
     }
     if (posted === null) {
-      posted = { url: await postReply(ref, `${permalink(loc)}\n\n${body}`, null), target: { ...loc, mode: "link" } };
+      const text = `${permalink(loc)}\n\n${body}`;
+      const r = z
+        .object({ html_url: z.string(), id: z.number() })
+        .parse(JSON.parse(await gh(["api", `${repo}/issues/${ref.number}/comments`, "--method", "POST", "-f", `body=${text}`])));
+      posted = { url: r.html_url, id: r.id, kind: "issue", text, target: { ...loc, mode: "link" } };
     }
     await mutateReview(ref, (r) => {
       const f = r.findings.find((x) => x.id === findingId);
-      if (f !== undefined) {
+      if (f !== undefined && posted !== null) {
         f.status = "posted";
         f.postedAt = new Date().toISOString();
+        f.target = { path: loc.path, startLine: loc.startLine, endLine: loc.endLine };
+        f.posted = {
+          id: posted.id,
+          kind: posted.kind,
+          url: posted.url,
+          path: posted.target.path,
+          startLine: posted.target.startLine,
+          endLine: posted.target.endLine,
+          mode: posted.target.mode,
+          body: posted.text,
+        };
       }
     });
     startDetailSync(ref);
     return { url: posted.url, where: describeTarget(posted.target) };
   }
 
+  /** Edit a posted finding comment in place, or move it (delete + repost) when its lines change. */
+  async function updatePostedFinding(
+    ref: PrRef,
+    findingId: string,
+    body: string,
+    target: CodeLocation | null,
+  ): Promise<{ url: string; where: string; moved: boolean }> {
+    const state = await readState(ref);
+    const finding = state.review?.findings.find((f) => f.id === findingId);
+    const posted = finding?.posted ?? null;
+    if (finding === undefined || posted === null) throw new Error("This finding hasn't been posted from the panel yet.");
+    const want = target ?? finding.target ?? { path: posted.path, startLine: posted.startLine, endLine: posted.endLine };
+    const same = want.path === posted.path && want.startLine === posted.startLine && want.endLine === posted.endLine;
+    const repo = `repos/${ref.owner}/${ref.repo}`;
+    const endpoint = posted.kind === "review" ? `${repo}/pulls/comments/${posted.id}` : `${repo}/issues/comments/${posted.id}`;
+    if (same) {
+      // Keep the permalink line that file/link comments start with.
+      const prefix = posted.mode === "inline" ? "" : `${posted.body.split("\n")[0]}\n\n`;
+      const text = `${prefix}${body}`;
+      const out = z.object({ html_url: z.string() }).parse(JSON.parse(await gh(["api", endpoint, "--method", "PATCH", "-f", `body=${text}`])));
+      await mutateReview(ref, (r) => {
+        const f = r.findings.find((x) => x.id === findingId);
+        if (f?.posted) f.posted.body = text;
+      });
+      startDetailSync(ref);
+      return { url: out.html_url, where: `updated in place (${describeTarget({ ...want, mode: posted.mode })})`, moved: false };
+    }
+    await gh(["api", endpoint, "--method", "DELETE"]);
+    const result = await postFinding(ref, findingId, body, want);
+    return { url: result.url, where: `moved: ${result.where}`, moved: true };
+  }
+
   // ---- worker tools ----
   const toolError = (message: string) => ({ content: [{ type: "text" as const, text: message }], isError: true });
+
+  bb.agents.registerTool({
+    name: "ghpr_update_finding",
+    description:
+      "Update the review finding this discussion is about (item id from your first prompt): its comment text, the lines the comment attaches to, and/or its priority, kind, title, explanation, or where-to-look locations. Changes land on the finding card; the reviewer posts or updates the GitHub comment from there.",
+    presentation: { label: { pending: "Updating finding", completed: "Updated finding" } },
+    parameters: z.object({
+      item: z.string(),
+      comment: z.string().min(1).max(20_000).optional(),
+      target: z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive() }).optional(),
+      priority: z.enum(PRIORITIES).optional(),
+      severity: z.enum(SEVERITIES).optional(),
+      title: z.string().min(1).max(200).optional(),
+      explanation: z.string().min(1).max(8000).optional(),
+      refs: z.array(z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), note: z.string().min(1).max(2000) })).max(6).optional(),
+    }),
+    async execute(input, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        const item = typeof meta.ghprItem === "string" ? meta.ghprItem : input.item;
+        if (!item.startsWith("f:")) return toolError("ghpr_update_finding only applies to review findings; use ghpr_publish_draft for replies.");
+        const id = item.slice(2);
+        const found = await mutateReview(ref, (r) => {
+          const f = r.findings.find((x) => x.id === id);
+          if (f === undefined) return false;
+          if (input.target !== undefined) f.target = { ...input.target, endLine: Math.max(input.target.endLine, input.target.startLine) };
+          if (input.priority !== undefined) f.priority = input.priority;
+          if (input.severity !== undefined) f.severity = input.severity;
+          if (input.title !== undefined) f.title = input.title;
+          if (input.explanation !== undefined) f.body = input.explanation;
+          if (input.refs !== undefined) f.refs = input.refs.map((x) => ({ ...x, endLine: Math.max(x.endLine, x.startLine) }));
+          return true;
+        });
+        if (!found) return toolError("That finding no longer exists.");
+        if (input.comment !== undefined) {
+          await mutateItem(ref, item, (it) => {
+            it.draft = input.comment ?? null;
+            it.draftStatus = "ready";
+          });
+        }
+        const posted = (await readState(ref)).review?.findings.find((x) => x.id === id)?.status === "posted";
+        return `Finding updated in the PR panel.${posted ? " It is already posted — the reviewer clicks Update on GitHub to push the new text and position." : ""}`;
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
 
   bb.agents.registerTool({
     name: "ghpr_publish_draft",
@@ -1700,6 +1814,8 @@ export default async function plugin(bb: BbPluginApi) {
           body: f.explanation,
           status: "open" as const,
           postedAt: null,
+          target: null,
+          posted: null,
         }));
         await mutateReview(ref, (r) => {
           r.findings = [...r.findings, ...added];
@@ -1992,7 +2108,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (kind === "discuss") {
       return {
-        tools: ["ghpr_publish_draft", "ghpr_publish_fix"],
+        tools: ["ghpr_publish_draft", "ghpr_publish_fix", "ghpr_update_finding"],
         skills: [],
         instructions:
           "You are a persistent discussion about one PR review comment, shown in a pane beside the comment. Explain and discuss; stay on this comment. Publish reply drafts with ghpr_publish_draft and proposed patches with ghpr_publish_fix (item id from your first prompt) — the author edits and posts from the PR panel; never post to GitHub yourself. Edit files in the checkout only when the author explicitly asks you to here.",
@@ -2190,6 +2306,14 @@ export default async function plugin(bb: BbPluginApi) {
       }),
     finding_post: ({ ref, findingId, body, target }) => postFinding(ref, findingId, body, target),
     walkthrough_start: (ref) => startWalkthrough(ref),
+    finding_set_target: async ({ ref, findingId, target }) => {
+      await mutateReview(ref, (r) => {
+        const f = r.findings.find((x) => x.id === findingId);
+        if (f !== undefined) f.target = target;
+      });
+      return { ok: true as const };
+    },
+    finding_update_posted: ({ ref, findingId, body, target }) => updatePostedFinding(ref, findingId, body, target),
     finding_locate: (ref) => startLocate(ref),
     comments_analyze: (ref) => startAnalysis(ref),
     fix_annotate: async ({ ref, item }) => {

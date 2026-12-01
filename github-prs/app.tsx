@@ -1627,13 +1627,29 @@ function FindingCard({
   }, [state.draft, text]);
   const item = `f:${finding.id}`;
   const where = `${finding.path}${finding.line === null ? "" : `:${finding.line}`}`;
-  // Where Post attaches the comment: the best inline-commentable location unless you pick another.
-  const locations = refsOf(finding);
+  // Where Post attaches the comment: the saved target (yours or the discussion's), else the best inline location.
+  const sameLoc = (x: { path: string; startLine: number; endLine: number }, y: { path: string; startLine: number; endLine: number }) =>
+    x.path === y.path && x.startLine === y.startLine && x.endLine === y.endLine;
+  const baseLocations = refsOf(finding);
+  const saved = finding.target;
+  const locations =
+    saved !== null && !baseLocations.some((r) => sameLoc(r, saved))
+      ? [...baseLocations, { ...saved, note: "chosen in the discussion" }]
+      : baseLocations;
   const targets = locations.map((r) => commentTarget(files, r));
   const bestIndex = Math.max(0, targets.findIndex((t) => t.mode === "inline"));
-  const [targetIndex, setTargetIndex] = useState<number | null>(null);
-  useEffect(() => setTargetIndex(null), [finding.id]);
-  const chosen = Math.min(targetIndex ?? bestIndex, locations.length - 1);
+  const savedIndex = saved === null ? -1 : locations.findIndex((r) => sameLoc(r, saved));
+  const chosen = Math.min(savedIndex >= 0 ? savedIndex : bestIndex, locations.length - 1);
+  const setTarget = (i: number) => {
+    const r = locations[i];
+    rpc
+      .call("finding_set_target", { ref: refObj, findingId: finding.id, target: { path: r.path, startLine: r.startLine, endLine: r.endLine } })
+      .then(onChanged, (c) => onError(describe(c)));
+  };
+  const posted = finding.posted;
+  const moving = posted !== null && !sameLoc(posted, locations[chosen]);
+  const postedText = posted === null ? null : posted.mode === "inline" ? posted.body : posted.body.split("\n").slice(2).join("\n");
+  const edited = posted !== null && (moving || text.trim() !== (postedText ?? "").trim());
   const [postedWhere, setPostedWhere] = useState<string | null>(null);
   const act = (work: () => Promise<unknown>) => {
     setBusy(true);
@@ -1683,7 +1699,7 @@ function FindingCard({
                 : null
             }
           />
-          {finding.status !== "posted" && (
+          {(
             <>
               <Textarea
                 value={text}
@@ -1691,14 +1707,24 @@ function FindingCard({
                 onBlur={() => {
                   if (text !== (state.draft ?? "")) rpc.call("draft_save", { ref: refObj, item, text }).catch(() => undefined);
                 }}
-                placeholder="The review comment to post…"
+                placeholder={posted === null ? "The review comment to post…" : "Edit the posted comment…"}
                 rows={3}
               />
+              {posted !== null && (
+                <p className="text-[11px] text-muted-foreground">
+                  Posted {describeTarget({ path: posted.path, startLine: posted.startLine, endLine: posted.endLine, mode: posted.mode })}
+                  {" · "}
+                  <UrlLink href={posted.url} className="underline-offset-2 hover:text-foreground hover:underline">
+                    view on GitHub
+                  </UrlLink>
+                  {edited && <span className="text-yellow-600 dark:text-yellow-400"> · changed since posting</span>}
+                </p>
+              )}
               <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
                 <span>Attach to</span>
                 <select
                   value={chosen}
-                  onChange={(e) => setTargetIndex(Number(e.target.value))}
+                  onChange={(e) => setTarget(Number(e.target.value))}
                   aria-label="Where to attach the comment"
                   className="h-7 min-w-0 max-w-full flex-1 truncate rounded-md border border-border bg-background px-2 font-mono text-[11px] outline-none focus:border-primary/50"
                 >
@@ -1707,11 +1733,18 @@ function FindingCard({
                       {r.path.split("/").pop()}:{r.startLine}
                       {r.endLine !== r.startLine ? `–${r.endLine}` : ""}
                       {targets[i].mode === "inline" ? "" : targets[i].mode === "file" ? " (file comment)" : " (not in diff)"}
+                      {r.note === "chosen in the discussion" ? " — from discussion" : ""}
                     </option>
                   ))}
                 </select>
               </div>
-              <p className="text-[11px] text-muted-foreground">Posts {describeTarget(targets[chosen])}.</p>
+              <p className="text-[11px] text-muted-foreground">
+                {posted === null
+                  ? `Posts ${describeTarget(targets[chosen])}.`
+                  : moving
+                    ? `Update moves it: deletes the comment on GitHub and reposts ${describeTarget(targets[chosen])}.`
+                    : "Update edits the comment on GitHub in place."}
+              </p>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant={discussActive ? "secondary" : "outline"}
@@ -1723,7 +1756,7 @@ function FindingCard({
                   {state.discussThreadId !== null ? "Resume discussion" : "Discuss"}
                 </Button>
                 <div className="flex-1" />
-                {finding.status === "open" ? (
+                {finding.status === "posted" ? null : finding.status === "open" ? (
                   <Button
                     variant="ghost"
                     size="sm"
@@ -1744,6 +1777,31 @@ function FindingCard({
                     Restore
                   </Button>
                 )}
+                {finding.status === "posted" && posted === null ? (
+                  <span className="text-[11px] text-muted-foreground">
+                    Posted before comment edits were supported — edit it on GitHub.
+                  </span>
+                ) : posted !== null ? (
+                  <Button
+                    size="sm"
+                    disabled={busy || text.trim() === "" || !edited}
+                    onClick={() =>
+                      act(() =>
+                        rpc
+                          .call("finding_update_posted", {
+                            ref: refObj,
+                            findingId: finding.id,
+                            body: text,
+                            target: { path: locations[chosen].path, startLine: locations[chosen].startLine, endLine: locations[chosen].endLine },
+                          })
+                          .then((r) => setPostedWhere(r.where)),
+                      )
+                    }
+                  >
+                    {busy ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="RefreshCw" className="size-3.5" />}
+                    {moving ? "Move & update on GitHub" : "Update on GitHub"}
+                  </Button>
+                ) : (
                 <Button
                   size="sm"
                   disabled={busy || text.trim() === ""}
@@ -1767,6 +1825,7 @@ function FindingCard({
                   {busy ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
                   Post comment
                 </Button>
+                )}
               </div>
             </>
           )}

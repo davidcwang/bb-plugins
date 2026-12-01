@@ -253,6 +253,22 @@ export const findingSchema = z.object({
   body: z.string(),
   status: z.enum(["open", "posted", "dismissed"]),
   postedAt: z.string().nullable(),
+  /** Where the comment attaches when posted; null = the best inline location among refs. */
+  target: z.object({ path: z.string(), startLine: z.number(), endLine: z.number() }).nullable().default(null),
+  /** The GitHub comment this finding was posted as, so it can be edited or moved. */
+  posted: z
+    .object({
+      id: z.number(),
+      kind: z.enum(["review", "issue"]),
+      url: z.string(),
+      path: z.string(),
+      startLine: z.number(),
+      endLine: z.number(),
+      mode: z.enum(["inline", "file", "link"]),
+      body: z.string(),
+    })
+    .nullable()
+    .default(null),
 });
 export type Finding = z.infer<typeof findingSchema>;
 
