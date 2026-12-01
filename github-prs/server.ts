@@ -18,6 +18,7 @@ import {
   REACTIONS,
   SEVERITIES,
   PRIORITIES,
+  PRIORITY_RANK,
   CONFIDENCES,
   emptyItem,
   emptyReview,
@@ -408,6 +409,12 @@ export default async function plugin(bb: BbPluginApi) {
       type: "boolean",
       label: "Keep PRs you've reviewed",
       description: "Keep open PRs you've reviewed in Needs review (GitHub drops the review request once you submit any review). Ones you've approved are shown separately until they merge or close.",
+      default: true,
+    },
+    autoDiscuss: {
+      type: "boolean",
+      label: "Start discussions with each review",
+      description: "When a review round reports findings, open each finding's discussion thread right away (3 at a time, highest priority first) so its explanation is ready when you look.",
       default: true,
     },
     reviewInstructions: {
@@ -1456,12 +1463,52 @@ export default async function plugin(bb: BbPluginApi) {
             it.draftStatus = "ready";
           });
         }
+        const { autoDiscuss } = await settings.get();
+        if (autoDiscuss) {
+          const ordered = [...added].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+          enqueueDiscussions(ref, ordered.map((f) => `f:${f.id}`));
+        }
         return `Reported ${added.length} finding(s) to the PR panel.`;
       } catch (cause) {
         return toolError(describe(cause));
       }
     },
   });
+
+  // ---- auto-started discussions: a small queue so a big round doesn't launch every thread at once ----
+  const DISCUSS_PARALLEL = 3;
+  const discussQueue: Array<{ ref: PrRef; item: string }> = [];
+  const discussActive = new Set<string>(); // thread ids still producing their opening explanation
+  function enqueueDiscussions(ref: PrRef, items: string[]): void {
+    for (const item of items) {
+      if (!discussQueue.some((q) => prKey(q.ref) === prKey(ref) && q.item === item)) discussQueue.push({ ref, item });
+    }
+    void pumpDiscussions();
+  }
+  let pumping = false;
+  async function pumpDiscussions(): Promise<void> {
+    if (pumping) return;
+    pumping = true;
+    try {
+      while (discussActive.size < DISCUSS_PARALLEL && discussQueue.length > 0) {
+        const next = discussQueue.shift()!;
+        try {
+          const before = (await readState(next.ref)).items[next.item]?.discussThreadId ?? null;
+          const threadId = await openDiscussion(next.ref, next.item);
+          if (threadId !== before) discussActive.add(threadId);
+        } catch (cause) {
+          bb.log.warn(`auto-discuss ${prKey(next.ref)} ${next.item}: ${describe(cause)}`);
+        }
+      }
+    } finally {
+      pumping = false;
+    }
+  }
+  const discussSettled = (threadId: string) => {
+    if (discussActive.delete(threadId)) void pumpDiscussions();
+  };
+  bb.events.on("thread.idle", ({ thread }) => discussSettled(thread.id));
+  bb.events.on("thread.failed", ({ thread }) => discussSettled(thread.id));
 
   const refInput = z.object({
     path: z.string().min(1),
