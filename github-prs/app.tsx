@@ -2885,7 +2885,7 @@ function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; t
   if (st.triage === "wont-fix") return { group: "skipped", glyph: "⊘", text: replied ? "won't fix · replied" : "won't fix", tone: "muted" };
   if (fix !== null && (fix.pushedAt ?? null) !== null) return { group: "addressed", glyph: "✓", text: replied ? "fixed · replied" : "fixed & pushed", tone: "good" };
   if (st.triage === "done") return { group: "addressed", glyph: "✓", text: replied ? "done · replied" : "done", tone: "good" };
-  if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: "fix applied, not pushed", tone: "accent" };
+  if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: "applied — push to finish", tone: "accent" };
   if (e.resolved) return { group: "addressed", glyph: "✓", text: "resolved", tone: "good" };
   if (replied) return { group: "addressed", glyph: "↩", text: "replied", tone: "good" };
   if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: "fix proposed", tone: "accent" };
@@ -2928,7 +2928,7 @@ function CommentPager({
   if (selected === undefined) return null;
   const label = (e: CommentEntry, n: number) => {
     const st = commentStatus(e);
-    return `${st.glyph} #${n} ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author}) · ${st.text}`;
+    return `${st.glyph} #${n} [${st.text}] ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author})`;
   };
   const groups: Array<[string, CommentEntry[]]> = COMMENT_GROUPS.map(([g, name]) => [name, sorted.filter((e) => commentStatus(e).group === g)]);
   const counts = COMMENT_GROUPS.map(([g, name]) => [name, sorted.filter((e) => commentStatus(e).group === g).length] as const).filter(([, n]) => n > 0);
