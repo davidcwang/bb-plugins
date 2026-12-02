@@ -44,6 +44,13 @@ invalidated is flagged with "Rebuild on top of workspace" instead of failing
 on Apply. It is removed when the PR leaves the list. Your own checkout is
 never switched, pulled, or written to.
 
+Workers run sandboxed and can't read your git/registry credentials, so they
+can't download private dependencies. The plugin server (which can) runs
+`go mod download` in the workspace whenever `go.mod`/`go.sum` change, and
+workers are told to build and test offline from the module cache
+(`GOPROXY=off`, `GOCACHE` under `$TMPDIR`) and to read dependency code, such
+as generated proto types, there.
+
 CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`.
 
 Settings: `searchQuery`, `reposDir`, `replyVoice` (standing guidance for

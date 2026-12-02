@@ -383,6 +383,10 @@ export const reviewWorktreeSchema = z.object({
   ahead: z.number().default(0),
   /** The PR head moved on GitHub past what the local changes sit on. */
   behind: z.boolean().default(false),
+  /** Hash of the dependency lockfiles last downloaded for (go.sum), so unchanged deps aren't refetched. */
+  depsHash: z.string().default(""),
+  /** Why the last dependency download failed, if it did. */
+  depsError: z.string().nullable().default(null),
 });
 export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
 

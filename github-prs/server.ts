@@ -246,6 +246,15 @@ function run(cmd: string, args: string[], cwd?: string): Promise<string> {
 }
 const gh = (args: string[]) => run("gh", args);
 const git = (cwd: string, args: string[]) => run("git", ["-C", cwd, ...args]);
+/** Like run, with a longer timeout (dependency downloads). */
+function runLong(cmd: string, args: string[], cwd: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, cwd }, (error, stdout, stderr) => {
+      if (error) reject(new Error(stderr.trim() !== "" ? stderr.trim().split("\n").slice(-6).join("\n") : error.message));
+      else resolve(stdout);
+    });
+  });
+}
 /** `git diff --no-index /dev/null <path>`: exits 1 when there is a diff, so read stdout regardless. */
 function gitDiffNoIndex(cwd: string, path: string): Promise<string> {
   return new Promise((resolve) => {
@@ -924,18 +933,45 @@ export default async function plugin(bb: BbPluginApi) {
         await rm(dir, { recursive: true, force: true });
         await git(source, ["worktree", "add", "--quiet", "--detach", dir, `origin/${head}`]);
       }
+      const previous = await bb.storage.kv.get<ReviewWorktree>(worktreeKey(ref));
       const worktree: ReviewWorktree = {
         path: dir,
         headRefName: head,
         baseRefName: base,
         refreshedAt: new Date().toISOString(),
         ...(await inspectWorktree(dir, head)),
+        depsHash: previous?.depsHash ?? "",
+        depsError: previous?.depsError ?? null,
       };
+      Object.assign(worktree, await prefetchDeps(dir, worktree.depsHash));
       await bb.storage.kv.set(worktreeKey(ref), worktree);
       return worktree;
     } catch (cause) {
       bb.log.warn(`review worktree for ${prKey(ref)}: ${describe(cause)}`);
       return null;
+    }
+  }
+
+  /**
+   * Download the workspace's dependencies here, in the plugin server, which has
+   * your git/registry credentials (~/.netrc, SSH keys) that sandboxed workers
+   * are deliberately denied. Workers then build and test offline from the
+   * shared caches. Go modules for now; skipped when go.sum is unchanged.
+   */
+  async function prefetchDeps(dir: string, lastHash: string): Promise<{ depsHash: string; depsError: string | null }> {
+    const { readFile } = await import("node:fs/promises");
+    const { createHash } = await import("node:crypto");
+    const sum = await readFile(join(dir, "go.sum"), "utf8").catch(() => null);
+    const mod = await readFile(join(dir, "go.mod"), "utf8").catch(() => null);
+    if (mod === null) return { depsHash: lastHash, depsError: null };
+    const hash = createHash("sha1").update(`${mod}\n${sum ?? ""}`).digest("hex").slice(0, 16);
+    if (hash === lastHash) return { depsHash: hash, depsError: null };
+    try {
+      await runLong("go", ["mod", "download"], dir, 5 * 60_000);
+      return { depsHash: hash, depsError: null };
+    } catch (cause) {
+      bb.log.warn(`go mod download in ${dir}: ${describe(cause)}`);
+      return { depsHash: "", depsError: describe(cause) };
     }
   }
 
@@ -1203,7 +1239,15 @@ export default async function plugin(bb: BbPluginApi) {
             ? ` It also holds ${worktree.changes.length} changed path(s)${worktree.ahead > 0 ? ` and ${worktree.ahead} local commit(s)` : ""} the author applied from the panel and hasn't pushed yet (\`git -C ${worktree.path} status\`, \`git -C ${worktree.path} diff HEAD\`) — treat them as part of the current code.`
             : "") +
           (worktree.behind ? ` NOTE: the PR head on GitHub has moved past what these local changes sit on (origin/${worktree.headRefName} is ${worktree.upstreamSha.slice(0, 12)}); mention it if it matters.` : "") +
-          ` Don't edit files or run git write commands in it unless the author explicitly asks you to in a discussion; patches go through ghpr_publish_fix and the author applies them.`,
+          ` Don't edit files or run git write commands in it unless the author explicitly asks you to in a discussion; patches go through ghpr_publish_fix and the author applies them.` +
+          (worktree.depsHash !== ""
+            ? ` Its Go dependencies (including private ones such as the generated pt-apis packages from cape.buf.dev) are already downloaded into the module cache (\`go env GOMODCACHE\`), so never fetch modules yourself — your sandbox can't reach private registries. Build and test offline: \`GOPROXY=off GOFLAGS=-mod=mod GOCACHE=$TMPDIR/gocache go build ./...\` (same env for go vet / go test). To read a dependency's code or generated types (e.g. proto field names and JSON tags), read it in the module cache; \`go list -m -f '{{.Dir}}' <module>\` prints its directory.`
+            : worktree.depsError !== null
+              ? ` Downloading its dependencies failed (${worktree.depsError.split("\n")[0]}), so private modules may be missing; say so rather than guessing at their contents.`
+              : "") +
+          (detail.checkout !== null
+            ? ` Other repos (e.g. API proto sources) are cloned next to it under ${JSON.stringify(dirname(detail.checkout.path))}; they may be behind, so for the exact version this PR builds against prefer the module cache.`
+            : ""),
       );
     }
     if (detail.checkout !== null) {
