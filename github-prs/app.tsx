@@ -2885,11 +2885,14 @@ function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; t
   if (st.triage === "wont-fix") return { group: "skipped", glyph: "⊘", text: replied ? "won't fix · replied" : "won't fix", tone: "muted" };
   if (fix !== null && (fix.pushedAt ?? null) !== null) return { group: "addressed", glyph: "✓", text: replied ? "fixed · replied" : "fixed & pushed", tone: "good" };
   if (st.triage === "done") return { group: "addressed", glyph: "✓", text: replied ? "done · replied" : "done", tone: "good" };
-  if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: "applied — push to finish", tone: "accent" };
-  if (e.resolved) return { group: "addressed", glyph: "✓", text: "resolved", tone: "good" };
+  // A code change that isn't on the PR yet keeps the comment in progress, replied or not.
+  const and = replied ? " · replied" : "";
+  if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: `applied — push to finish${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: `fix proposed — apply & push${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "pending") return { group: "progress", glyph: "◐", text: `fix in progress${and}`, tone: "accent" };
+  if (e.resolved) return { group: "addressed", glyph: "✓", text: replied ? "resolved · replied" : "resolved", tone: "good" };
+  // No code change in play: a reply (an answer or a push-back) addresses it.
   if (replied) return { group: "addressed", glyph: "↩", text: "replied", tone: "good" };
-  if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: "fix proposed", tone: "accent" };
-  if (fix !== null && fix.status === "pending") return { group: "progress", glyph: "◐", text: "fix in progress", tone: "accent" };
   if (st.draft !== null && st.draft.trim() !== "") return { group: "progress", glyph: "◐", text: "reply drafted", tone: "accent" };
   if (st.triage === "address") return { group: "todo", glyph: "●", text: "to address", tone: "warn" };
   return { group: "todo", glyph: "○", text: "new", tone: "muted" };
