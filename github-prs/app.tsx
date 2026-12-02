@@ -75,14 +75,27 @@ function ago(iso: string): string {
 
 /** Split a possibly multi-file unified patch into per-file patches for <Diff>. */
 function splitPatch(patch: string): Array<{ path: string; patch: string }> {
-  const parts = patch.split(/^(?=diff --git )/m).filter((p) => p.trim() !== "");
-  if (parts.length === 0) return [];
-  if (parts.length === 1 && !parts[0].startsWith("diff --git")) {
-    return [{ path: "patch", patch: parts[0] }];
+  // Files start at "diff --git", or at a bare "--- a/x" + "+++ b/x" pair
+  // (agents often omit the diff --git line; git apply accepts both).
+  const lines = patch.split("\n");
+  const starts: number[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith("diff --git ")) starts.push(i);
+    else if (lines[i].startsWith("--- ") && lines[i + 1]?.startsWith("+++ ")) {
+      const prev = starts.length === 0 ? -1 : starts[starts.length - 1];
+      // part of the current diff --git header, not a new file
+      const inHeader = prev >= 0 && lines[prev].startsWith("diff --git ") && !lines.slice(prev + 1, i).some((l) => l.startsWith("@@"));
+      if (!inHeader) starts.push(i);
+    }
   }
-  return parts.map((p) => {
-    const m = p.match(/^diff --git a\/(.+?) b\//);
-    return { path: m?.[1] ?? "patch", patch: p };
+  if (starts.length === 0) return patch.trim() === "" ? [] : [{ path: "patch", patch }];
+  return starts.map((start, n) => {
+    const chunk = lines.slice(start, starts[n + 1] ?? lines.length).join("\n");
+    const plus = /^\+\+\+ (?:b\/)?(.+)$/m.exec(chunk)?.[1];
+    const minus = /^--- (?:a\/)?(.+)$/m.exec(chunk)?.[1];
+    const git = /^diff --git a\/(.+?) b\//.exec(chunk)?.[1];
+    const path = (plus !== undefined && plus !== "/dev/null" ? plus : undefined) ?? git ?? (minus !== "/dev/null" ? minus : undefined) ?? "patch";
+    return { path: path.trim(), patch: chunk.endsWith("\n") ? chunk : `${chunk}\n` };
   });
 }
 
