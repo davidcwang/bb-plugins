@@ -147,6 +147,8 @@ export const fixSchema = z.object({
   pushedAt: z.string().nullable().default(null),
   /** Set when a ready fix no longer applies to the PR workspace (another applied fix changed its files): why. */
   conflict: z.string().nullable().default(null),
+  /** You accepted the proposal; "Apply accepted fixes" applies every accepted one together. */
+  acceptedAt: z.string().nullable().default(null),
 });
 export type Fix = z.infer<typeof fixSchema>;
 
@@ -424,6 +426,25 @@ export const validationStateSchema = z.object({
   tests: validationRunSchema.nullable().default(null),
 });
 export type ValidationState = z.infer<typeof validationStateSchema>;
+
+/** One run that applies every accepted fix to the workspace together, merging overlaps. */
+export const integrationSchema = z.object({
+  status: z.enum(["running", "done", "failed"]),
+  threadId: z.string().nullable(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  /** Items in the order they were applied. */
+  items: z.array(z.string()),
+  results: z
+    .array(z.object({ item: z.string(), status: z.enum(["applied", "merged", "partial", "skipped"]), note: z.string() }))
+    .default([]),
+  summary: z.string(),
+  error: z.string().nullable(),
+  /** Start a re-review and the build & tests once it lands. */
+  validateAfter: z.boolean(),
+  model: runModelSchema.nullable().default(null),
+});
+export type Integration = z.infer<typeof integrationSchema>;
 
 export const prDetailSchema = z.object({
   summary: prSummarySchema,

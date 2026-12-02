@@ -56,6 +56,8 @@ import {
   type ValidationKind,
   type ValidationState,
   validationStateSchema,
+  type Integration,
+  integrationSchema,
   type Walkthrough,
 } from "./shared";
 
@@ -190,6 +192,9 @@ export const rpcContract = defineRpcContract({
       unpushedPatch: z.string(),
       fingerprint: z.string(),
       validation: validationStateSchema,
+      /** Accepted, not-yet-applied fixes in the order they'd be applied. */
+      accepted: z.array(z.object({ item: z.string(), title: z.string(), priority: z.string().nullable(), summary: z.string() })),
+      integration: integrationSchema.nullable(),
     }),
   },
   workspace_commit: {
@@ -199,6 +204,14 @@ export const rpcContract = defineRpcContract({
   workspace_push: {
     input: prRefSchema,
     output: z.object({ detail: z.string() }),
+  },
+  fix_accept: {
+    input: z.object({ ref: prRefSchema, item: z.string(), accepted: z.boolean() }),
+    output: itemStateSchema,
+  },
+  integrate_start: {
+    input: z.object({ ref: prRefSchema, validateAfter: z.boolean() }),
+    output: integrationSchema,
   },
   validate_start: {
     input: z.object({ ref: prRefSchema, kind: z.enum(VALIDATION_KINDS) }),
@@ -1272,7 +1285,7 @@ export default async function plugin(bb: BbPluginApi) {
       ghprItem: item,
     });
     return mutateItem(ref, item, (it) => {
-      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null, conflict: null };
+      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null, conflict: null, acceptedAt: null };
     });
   }
 
@@ -1785,6 +1798,29 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: "ghpr_report_integration",
+    description: "Report the result of applying the accepted fixes to the PR workspace: one result per fix and a summary.",
+    presentation: { label: { pending: "Reporting applied fixes", completed: "Reported applied fixes" } },
+    parameters: z.object({
+      results: z
+        .array(z.object({ item: z.string(), status: z.enum(["applied", "merged", "partial", "skipped"]), note: z.string().max(2000).default("") }))
+        .min(1)
+        .max(50),
+      summary: z.string().min(1).max(4000),
+    }),
+    async execute({ results, summary }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ok = await finishIntegration(parseKey(meta.ghprPr), threadId, { results, summary });
+        return ok ? "Recorded in the PR panel." : toolError("This run is no longer the active one; nothing recorded.");
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
     name: "ghpr_report_validation",
     description:
       "Report the result of re-reviewing or testing the PR workspace's local changes (kind from your prompt). The author sees it in the PR panel before pushing.",
@@ -1914,6 +1950,7 @@ export default async function plugin(bb: BbPluginApi) {
             appliedAt: null,
             pushedAt: null,
             conflict: null,
+            acceptedAt: null,
           };
         });
         return "Proposed fix published to the PR panel.";
@@ -2273,6 +2310,14 @@ export default async function plugin(bb: BbPluginApi) {
           "You are a read-only worker building a ground-up walkthrough of one PR. Publish it with one ghpr_publish_walkthrough call; never edit files, never run git write commands, never post to GitHub.",
       };
     }
+    if (kind === "integrate") {
+      return {
+        tools: ["ghpr_report_integration"],
+        skills: [],
+        instructions:
+          "You apply the author's accepted fixes to one PR's workspace in a single pass, merging overlapping ones, then report with ghpr_report_integration. You may edit files in that PR workspace only; never commit, push, stash, reset, copy the repo, or post to GitHub.",
+      };
+    }
     if (kind === "validate") {
       return {
         tools: ["ghpr_report_validation"],
@@ -2324,6 +2369,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (review?.locating === true && review.locateThreadId === threadId) {
         await mutateReview(ref, (r) => void (r.locating = false));
       }
+      return;
+    }
+    if (kind === "integrate") {
+      await finishIntegration(ref, threadId, { error: "The worker finished without reporting. Check the workspace diff before running again — it may have applied some fixes." });
       return;
     }
     if (kind === "validate") {
@@ -2550,11 +2599,13 @@ export default async function plugin(bb: BbPluginApi) {
     const wt = await readWorktree(ref);
     const validation = await readValidation(ref);
     void recheckFixes(ref).catch(() => undefined);
-    if (wt === null) return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation };
+    const accepted = await acceptedFixes(ref);
+    const integration = (await bb.storage.kv.get<Integration>(integrationKey(ref))) ?? null;
+    if (wt === null) return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation, accepted, integration };
     const patch = wt.changes.length > 0 ? await workspacePatch(wt.path) : "";
     const unpushedPatch =
       wt.ahead > 0 && wt.upstreamSha !== "" ? await git(wt.path, ["-c", "core.quotepath=off", "diff", `${wt.upstreamSha}..HEAD`]).catch(() => "") : "";
-    return { workspace: wt, patch, unpushedPatch, fingerprint: await workspaceFingerprint(wt), validation };
+    return { workspace: wt, patch, unpushedPatch, fingerprint: await workspaceFingerprint(wt), validation, accepted, integration };
   }
 
   async function workspaceCommit(ref: PrRef, message: string): Promise<{ detail: string }> {
@@ -2601,6 +2652,108 @@ export default async function plugin(bb: BbPluginApi) {
     startDetailSync(ref);
     realtimePing(ref);
     return { detail: `Pushed ${ahead} commit(s) to ${wt.headRefName}.` };
+  }
+
+  const integrationKey = (ref: PrRef) => `integrate:${prKey(ref)}`;
+
+  /** Accepted, unapplied fixes, highest priority first (unassessed last), then by item id. */
+  async function acceptedFixes(ref: PrRef): Promise<Array<{ item: string; title: string; priority: string | null; summary: string }>> {
+    const state = await readState(ref);
+    return Object.entries(state.items)
+      .filter(([, it]) => it.fix?.status === "ready" && (it.fix.acceptedAt ?? null) !== null)
+      .map(([item, it]) => ({
+        item,
+        title: it.assessment?.title ?? it.fix?.summary.split(/(?<=\.)\s/)[0]?.slice(0, 140) ?? item,
+        priority: it.assessment?.priority ?? null,
+        summary: it.fix?.summary ?? "",
+      }))
+      .sort(
+        (a, b) =>
+          (a.priority === null ? 9 : PRIORITY_RANK[a.priority as keyof typeof PRIORITY_RANK]) -
+            (b.priority === null ? 9 : PRIORITY_RANK[b.priority as keyof typeof PRIORITY_RANK]) || a.item.localeCompare(b.item),
+      );
+  }
+
+  /** One worker applies every accepted fix to the workspace, merging the ones that overlap. */
+  async function startIntegration(ref: PrRef, validateAfter: boolean): Promise<Integration> {
+    const running = await bb.storage.kv.get<Integration>(integrationKey(ref));
+    if (running?.status === "running") return running;
+    const detail = await getDetail(ref);
+    const wt = await ensureWorktree(ref, detail.summary);
+    if (wt === null) throw new Error("This PR has no workspace (no local clone of the repo under the repos directory).");
+    const accepted = await acceptedFixes(ref);
+    if (accepted.length === 0) throw new Error("No accepted fixes to apply.");
+    const state = await readState(ref);
+    const dir = join(dirname(db.name), "integrate", `${ref.owner}--${ref.repo}--${ref.number}`.toLowerCase());
+    await rm(dir, { recursive: true, force: true });
+    await mkdir(dir, { recursive: true });
+    const lines: string[] = [];
+    for (const [i, a] of accepted.entries()) {
+      const fix = state.items[a.item]?.fix;
+      if (fix === null || fix === undefined) continue;
+      const file = join(dir, `${String(i + 1).padStart(2, "0")}.patch`);
+      await writeFile(file, fix.patch.endsWith("\n") ? fix.patch : `${fix.patch}\n`, "utf8");
+      const notes = fix.notes.map((n) => `    - ${n.path}:${n.startLine}-${n.endLine}: ${n.note.replace(/\s+/g, " ")}`).join("\n");
+      lines.push(
+        `${i + 1}. item ${JSON.stringify(a.item)}${a.priority === null ? "" : ` (${a.priority})`} — patch ${file}\n   Intent: ${fix.summary.replace(/\s+/g, " ")}${notes === "" ? "" : `\n   Notes:\n${notes}`}`,
+      );
+    }
+    const key = prKey(ref);
+    const prompt = [
+      `Apply ${accepted.length} accepted fix(es) for GitHub PR ${key} to its PR workspace, together, in order. The author reviewed and accepted each proposal and does not want to babysit conflicts: where fixes overlap, merge them so every fix's intent holds on top of the ones before it.`,
+      prContextText(detail, wt),
+      `You MAY edit files in the PR workspace ${JSON.stringify(wt.path)} for this task — nowhere else. Never commit, push, stash, reset, or copy the repo; leave the result as uncommitted changes for the author to review.`,
+      `The accepted fixes, in the order to apply them:\n${lines.join("\n")}`,
+      `For each one, in order: first try \`git -C ${wt.path} apply --3way --whitespace=nowarn <patch>\`. If it applies, it's "applied". If it doesn't (an earlier fix changed the same code, or the patch is stale), apply it by hand: read the patch, its intent, and its notes, and edit the files so the result achieves the same change on top of what's there now — without undoing or weakening earlier fixes — and call it "merged". If a fix truly can't be reconciled with an earlier one (they contradict), don't force it: leave it out, call it "skipped", and explain. Use "partial" if you could only land part of it.`,
+      `When all are in, run the project's quick compile check on the touched packages (e.g. \`go build ./...\` and \`go vet\` on them; the equivalent for other languages) and fix only breakage your merging caused. Don't run the full test suite — that's a separate step.`,
+      `Report once with ghpr_report_integration: results — one { item, status: applied|merged|partial|skipped, note } per fix (note: one sentence, what you did for it, especially for merged/partial/skipped) — and a 2–4 sentence summary including the compile check result. Then reply with one line and stop.`,
+    ].join("\n\n");
+    const threadId = await spawnWorker(`Apply accepted fixes: ${key}`, prompt, { ghprKind: "integrate", ghprPr: key });
+    const run: Integration = {
+      status: "running",
+      threadId,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+      items: accepted.map((a) => a.item),
+      results: [],
+      summary: "",
+      error: null,
+      validateAfter,
+      model: await resolveRunModel(threadId),
+    };
+    await bb.storage.kv.set(integrationKey(ref), run);
+    realtimePing(ref);
+    return run;
+  }
+
+  /** Record an integration's outcome: mark landed fixes applied, refresh the workspace, optionally validate. */
+  async function finishIntegration(ref: PrRef, threadId: string, outcome: { results: Integration["results"]; summary: string } | { error: string }) {
+    const run = await bb.storage.kv.get<Integration>(integrationKey(ref));
+    if (run === undefined || run.threadId !== threadId || run.status !== "running") return false;
+    const now = new Date().toISOString();
+    if ("error" in outcome) {
+      await bb.storage.kv.set(integrationKey(ref), { ...run, status: "failed", finishedAt: now, error: outcome.error });
+    } else {
+      const landed = new Set(outcome.results.filter((r) => r.status !== "skipped").map((r) => r.item));
+      const state = await readState(ref);
+      for (const item of run.items) {
+        const fix = state.items[item]?.fix;
+        if (fix === null || fix === undefined || !landed.has(item)) continue;
+        fix.status = "applied";
+        fix.appliedAt = now;
+        fix.conflict = null;
+      }
+      await bb.storage.kv.set(stateKey(ref), state);
+      await bb.storage.kv.set(integrationKey(ref), { ...run, status: "done", finishedAt: now, results: outcome.results, summary: outcome.summary });
+    }
+    const wt = await readWorktree(ref);
+    if (wt !== null) await bb.storage.kv.set(worktreeKey(ref), wt);
+    await recheckFixes(ref);
+    realtimePing(ref);
+    if (!("error" in outcome) && run.validateAfter) {
+      for (const kind of VALIDATION_KINDS) void startValidation(ref, kind).catch((c: unknown) => bb.log.warn(`validate after integrate: ${describe(c)}`));
+    }
+    return true;
   }
 
   /** Re-review the workspace's local changes, or run the project's checks on them. */
@@ -2764,6 +2917,11 @@ export default async function plugin(bb: BbPluginApi) {
     workspace_commit: ({ ref, message }) => workspaceCommit(ref, message),
     workspace_push: (ref) => workspacePush(ref),
     validate_start: ({ ref, kind }) => startValidation(ref, kind),
+    fix_accept: ({ ref, item, accepted }) =>
+      mutateItem(ref, item, (it) => {
+        if (it.fix !== null && it.fix.status === "ready") it.fix.acceptedAt = accepted ? new Date().toISOString() : null;
+      }),
+    integrate_start: ({ ref, validateAfter }) => startIntegration(ref, validateAfter),
     workspace_discard: (ref) => workspaceDiscard(ref),
     fix_discard: ({ ref, item }) => mutateItem(ref, item, (it) => void (it.fix = null)),
     checkout_get: (ref) => checkoutFor(ref, null),

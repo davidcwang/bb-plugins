@@ -16,7 +16,11 @@ sidebar page ("Pull Requests").
   Post (or Post & resolve). Reactions (👍 🎉 …) toggle on any comment.
 - **Proposed fixes** — "Propose fix" (or a discussion) produces a unified
   patch with inline notes, validated with `git apply --check` against the PR
-  workspace before it is accepted; "Apply to workspace" applies it there.
+  workspace before it is offered. Review each one and **Accept** it; then
+  "Apply accepted fixes" (in the PR workspace bar) has one worker apply them
+  all together, highest priority first, merging the ones that overlap, and
+  compile-check the result (optionally followed by a re-review and the build &
+  tests). "Apply now" still applies a single fix directly.
 
 GitHub access uses the `gh` CLI's login (read via GraphQL/REST, writes via
 REST + `resolveReviewThread`). Local checkouts are matched by origin URL

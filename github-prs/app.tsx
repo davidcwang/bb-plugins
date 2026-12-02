@@ -41,6 +41,7 @@ import {
   type ValidationKind,
   type ValidationRun,
   type ValidationState,
+  type Integration,
   type PrFile,
   type PrRef,
   type PrSummary,
@@ -814,18 +815,32 @@ function FixPanel({
   const conflict = fix.status === "ready" ? (fix.conflict ?? null) : null;
   const rebuild = () => act("fix", () => rpc.call("fix_start", { ref: refObj, item, guidance: rebuildGuidance(conflict) }));
   const ready = fix.status === "ready";
+  const accepted = ready && (fix.acceptedAt ?? null) !== null;
+  const accept = (on: boolean) => act("accept", () => rpc.call("fix_accept", { ref: refObj, item, accepted: on }));
   const actions = (
     <div className="flex flex-wrap items-center gap-2">
-      {ready && conflict !== null && (
-        <Button size="sm" disabled={busy !== null} onClick={rebuild}>
+      {ready &&
+        (accepted ? (
+          <Button size="sm" variant="outline" className="border-green-600/50 text-green-700 dark:text-green-400" disabled={busy !== null} onClick={() => accept(false)}>
+            <Icon name="Check" className="size-3.5" />
+            Accepted — undo
+          </Button>
+        ) : (
+          <Button size="sm" disabled={busy !== null} onClick={() => accept(true)}>
+            {busy === "accept" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Check" className="size-3.5" />}
+            Accept fix
+          </Button>
+        ))}
+      {ready && conflict !== null && !accepted && (
+        <Button size="sm" variant="outline" disabled={busy !== null} onClick={rebuild}>
           {busy === "fix" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="RefreshCw" className="size-3.5" />}
           Rebuild on top of workspace
         </Button>
       )}
       {ready && conflict === null && (
-        <Button size="sm" disabled={busy !== null} onClick={apply}>
+        <Button size="sm" variant="outline" disabled={busy !== null} onClick={apply}>
           {busy === "apply" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
-          Apply to workspace
+          Apply now
         </Button>
       )}
       {fix.status !== "pending" && conflict === null && (
@@ -856,15 +871,29 @@ function FixPanel({
   );
   return (
     <div className="space-y-2">
-      {conflict !== null && (
-        <div className="rounded-md border border-yellow-500/50 bg-yellow-500/10 px-3 py-2 text-xs">
-          <span className="font-medium">Out of date with the workspace.</span> {conflict} “Rebuild on top of workspace” regenerates this fix against
-          the code as it is now (other applied fixes included), keeping the same intent.
+      {accepted ? (
+        <div className="rounded-md border border-green-600/40 bg-green-600/10 px-3 py-2 text-xs">
+          <span className="font-medium">Accepted.</span> It goes in with the other accepted fixes when you click “Apply accepted fixes” in the PR
+          workspace bar — overlapping fixes are merged there{conflict !== null ? ", including this one's overlap with what's already applied" : ""}.
         </div>
+      ) : (
+        conflict !== null && (
+          <div className="rounded-md border border-yellow-500/50 bg-yellow-500/10 px-3 py-2 text-xs">
+            <span className="font-medium">Out of date with the workspace.</span> {conflict} Accept it and it gets merged in when the accepted fixes are
+            applied, or rebuild it now on top of the workspace.
+          </div>
+        )
       )}
       <div className="flex flex-wrap items-center gap-2 text-xs">
         {fix.status === "pending" && <Spinner label="Generating a fix — reading the code and checking the patch applies…" />}
-        {fix.status === "ready" && (conflict === null ? <Chip tone="accent">ready to apply</Chip> : <Chip tone="warn">conflicts with workspace</Chip>)}
+        {fix.status === "ready" &&
+          (accepted ? (
+            <Chip tone="good">accepted</Chip>
+          ) : conflict === null ? (
+            <Chip tone="accent">proposed — review & accept</Chip>
+          ) : (
+            <Chip tone="warn">conflicts with workspace</Chip>
+          ))}
         {fix.status === "applied" && <Chip tone="good">{(fix.pushedAt ?? null) !== null ? "pushed" : "applied"} {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
         {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
       </div>
@@ -2011,6 +2040,8 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
     unpushedPatch: string;
     fingerprint: string;
     validation: ValidationState;
+    accepted: Array<{ item: string; title: string; priority: string | null; summary: string }>;
+    integration: Integration | null;
   };
   const [data, setData] = useState<Data | null>(null);
   const key = prKey(refObj);
@@ -2020,6 +2051,7 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
   const [busy, setBusy] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<"discard" | "push" | null>(null);
   const [done, setDone] = useState<string | null>(null);
+  const [validateAfter, setValidateAfter] = useRemembered<boolean>("ghpr:integrate:validateAfter", true);
   const load = useCallback(() => {
     rpc.call("workspace_get", refObj).then((d) => setData(d as Data), () => undefined);
   }, [rpc, key]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2036,7 +2068,10 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
     );
   }
   const files = ws.changes.length;
-  const pending = files > 0 || ws.ahead > 0;
+  const accepted = data?.accepted ?? [];
+  const integration = data?.integration ?? null;
+  const integrating = integration?.status === "running";
+  const pending = files > 0 || ws.ahead > 0 || accepted.length > 0 || integrating;
   const validation = data?.validation ?? { review: null, tests: null };
   const fresh = (r: ValidationRun | null) => r !== null && r.status === "done" && r.fingerprint === data?.fingerprint;
   const act = (label: string, work: () => Promise<unknown>) => {
@@ -2071,6 +2106,8 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
         <div className="flex-1" />
         {pending ? (
           <>
+            {integrating && <Chip tone="accent">applying fixes…</Chip>}
+            {accepted.length > 0 && !integrating && <Chip tone="good">{accepted.length} accepted, not applied</Chip>}
             {files > 0 && <Chip tone="accent">{files} file{files === 1 ? "" : "s"} uncommitted</Chip>}
             {ws.ahead > 0 && <Chip tone="accent">{ws.ahead} commit{ws.ahead === 1 ? "" : "s"} not pushed</Chip>}
             <ValidationChip label="re-review" run={validation.review} fresh={fresh(validation.review)} />
@@ -2091,8 +2128,47 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
       {done !== null && <p className="mt-1 text-green-600 dark:text-green-400">{done}</p>}
       {open && (
         <div className="mt-3 space-y-4">
+          {/* 0. accepted fixes */}
+          {(accepted.length > 0 || integration !== null) && (
+            <section className="space-y-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Apply accepted fixes</div>
+              {accepted.length > 0 && !integrating && (
+                <>
+                  <ol className="space-y-0.5">
+                    {accepted.map((a, i) => (
+                      <li key={a.item} className="flex gap-2">
+                        <span className="w-4 text-right text-muted-foreground">{i + 1}.</span>
+                        {a.priority !== null && <span className="font-mono text-[10px] uppercase text-muted-foreground">{a.priority}</span>}
+                        <span className="min-w-0 flex-1 truncate">{a.title}</span>
+                      </li>
+                    ))}
+                  </ol>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      size="sm"
+                      disabled={busy !== null}
+                      onClick={() => act("integrate", () => rpc.call("integrate_start", { ref: refObj, validateAfter }))}
+                    >
+                      {busy === "integrate" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
+                      Apply {accepted.length} accepted fix{accepted.length === 1 ? "" : "es"}
+                    </Button>
+                    <label className="inline-flex items-center gap-1.5 text-muted-foreground">
+                      <input type="checkbox" checked={validateAfter} onChange={(e) => setValidateAfter(e.target.checked)} />
+                      then re-review and run build & tests
+                    </label>
+                  </div>
+                  <p className="text-muted-foreground">
+                    One Claude run applies them in this order (highest priority first) and merges any that overlap, then compile-checks the result.
+                    Nothing is committed or pushed.
+                  </p>
+                </>
+              )}
+              {integration !== null && <IntegrationResult run={integration} />}
+            </section>
+          )}
+
           {/* 1. changes */}
-          {pending && (
+          {(files > 0 || ws.ahead > 0) && (
             <section className="space-y-2">
               <div className="flex items-center gap-2">
                 <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">1 · Changes</span>
@@ -2261,6 +2337,50 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
               )}
             </div>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function IntegrationResult({ run }: { run: Integration }) {
+  const [showWorker, setShowWorker] = useState(false);
+  const tone = { applied: "good", merged: "accent", partial: "warn", skipped: "bad" } as const;
+  return (
+    <div className="space-y-1.5 rounded-md border border-border bg-card p-2.5">
+      <div className="flex items-center gap-2">
+        {run.status === "running" ? (
+          <Spinner label={`Applying ${run.items.length} fix${run.items.length === 1 ? "" : "es"} — merging overlaps and compile-checking…`} />
+        ) : (
+          <span className="text-xs font-medium">
+            {run.status === "failed" ? "Applying fixes didn't finish" : "Accepted fixes applied"}
+            <span className="ml-2 font-normal text-muted-foreground">
+              {run.finishedAt !== null ? ago(run.finishedAt) : ""}
+              {runModelLabel(run.model) !== null && ` · ${runModelLabel(run.model)}`}
+            </span>
+          </span>
+        )}
+      </div>
+      {run.error !== null && <p className="text-destructive">{run.error}</p>}
+      {run.results.length > 0 && (
+        <ul className="space-y-0.5">
+          {run.results.map((r) => (
+            <li key={r.item} className="flex gap-2">
+              <Chip tone={tone[r.status]}>{r.status}</Chip>
+              <span className="min-w-0 flex-1">{r.note}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {run.summary !== "" && <Markdown content={run.summary} className="text-xs" />}
+      {run.threadId !== null && (
+        <button type="button" className="text-[10px] text-muted-foreground underline-offset-2 hover:underline" onClick={() => setShowWorker((v) => !v)}>
+          {showWorker ? "Hide worker" : "Show worker"}
+        </button>
+      )}
+      {showWorker && run.threadId !== null && (
+        <div className="h-96 overflow-hidden rounded border border-border">
+          <ThreadChat threadId={run.threadId} variant="compact" layout="contained" permissionPolicy="editable" className="h-full" />
         </div>
       )}
     </div>
@@ -3161,8 +3281,9 @@ function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; t
   // A code change that isn't on the PR yet keeps the comment in progress, replied or not.
   const and = replied ? " · replied" : "";
   if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: `applied — push to finish${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "ready" && (fix.acceptedAt ?? null) !== null) return { group: "progress", glyph: "◑", text: `fix accepted — waiting to apply${and}`, tone: "good" };
   if (fix !== null && fix.status === "ready" && (fix.conflict ?? null) !== null) return { group: "progress", glyph: "⚠", text: `fix conflicts — rebuild${and}`, tone: "warn" };
-  if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: `fix proposed — apply & push${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: `fix proposed — review & accept${and}`, tone: "accent" };
   if (fix !== null && fix.status === "pending") return { group: "progress", glyph: "◐", text: `fix in progress${and}`, tone: "accent" };
   if (e.resolved) return { group: "addressed", glyph: "✓", text: replied ? "resolved · replied" : "resolved", tone: "good" };
   // No code change in play: a reply (an answer or a push-back) addresses it.
