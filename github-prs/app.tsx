@@ -4,7 +4,7 @@
 // Overview / Files / Comments — where each review thread carries triage state,
 // an AI-draftable reply you edit and post, reactions, resolve, and a proposed
 // fix you can preview as a diff and apply to the local checkout.
-import { Component, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import {
   definePluginApp,
@@ -602,8 +602,32 @@ function Textarea({
   placeholder?: string;
   rows?: number;
 }) {
+  // Grow with the text (up to 60% of the window, then scroll) so long drafts don't need dragging open.
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+  const fit = useCallback(() => {
+    const el = ref.current;
+    if (el === null) return;
+    el.style.height = "auto";
+    const border = el.offsetHeight - el.clientHeight;
+    el.style.height = `${Math.min(el.scrollHeight + border, Math.round(window.innerHeight * 0.6))}px`;
+  }, []);
+  useLayoutEffect(fit, [value, fit]);
+  useEffect(() => {
+    const el = ref.current;
+    if (el === null) return;
+    let width = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth !== width) {
+        width = el.clientWidth;
+        fit();
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fit]);
   return (
     <textarea
+      ref={ref}
       value={value}
       onChange={(e) => onChange(e.target.value)}
       onBlur={onBlur}
