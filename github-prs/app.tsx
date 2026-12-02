@@ -1665,8 +1665,9 @@ function FindingPager({
     ["Dismissed", sorted.filter((f) => f.status === "dismissed")],
   ];
   const number = new Map(sorted.map((f, i) => [f.id, i + 1]));
+  const glyph = (f: Finding) => (f.status === "posted" ? "💬" : f.status === "dismissed" ? "⊘" : f.confidence === "confirmed" ? "●" : "○");
   const label = (f: Finding) =>
-    `#${number.get(f.id)} ${f.priority.toUpperCase()} · ${f.title} — ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`}${f.confidence === "plausible" ? " (unverified)" : ""}`;
+    `${glyph(f)} #${number.get(f.id)} ${f.priority.toUpperCase()} · ${f.title} — ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`}${f.confidence === "plausible" ? " (unverified)" : ""}`;
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2">
@@ -2866,6 +2867,34 @@ function sortComments(entries: CommentEntry[]): CommentEntry[] {
     );
 }
 
+type CommentGroup = "todo" | "progress" | "addressed" | "skipped";
+const COMMENT_GROUPS: Array<[CommentGroup, string]> = [
+  ["todo", "To do"],
+  ["progress", "In progress"],
+  ["addressed", "Addressed"],
+  ["skipped", "Won't fix"],
+];
+/**
+ * Where a comment on your PR stands, from triage, its fix, your reply, and
+ * GitHub's resolved flag — the counterpart of a finding's open/posted/dismissed.
+ */
+function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; text: string; tone: "muted" | "good" | "warn" | "accent" } {
+  const st = e.state;
+  const fix = st.fix;
+  const replied = st.postedAt !== null && st.postedAt !== undefined;
+  if (st.triage === "wont-fix") return { group: "skipped", glyph: "⊘", text: replied ? "won't fix · replied" : "won't fix", tone: "muted" };
+  if (fix !== null && (fix.pushedAt ?? null) !== null) return { group: "addressed", glyph: "✓", text: replied ? "fixed · replied" : "fixed & pushed", tone: "good" };
+  if (st.triage === "done") return { group: "addressed", glyph: "✓", text: replied ? "done · replied" : "done", tone: "good" };
+  if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: "fix applied, not pushed", tone: "accent" };
+  if (e.resolved) return { group: "addressed", glyph: "✓", text: "resolved", tone: "good" };
+  if (replied) return { group: "addressed", glyph: "↩", text: "replied", tone: "good" };
+  if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: "fix proposed", tone: "accent" };
+  if (fix !== null && fix.status === "pending") return { group: "progress", glyph: "◐", text: "fix in progress", tone: "accent" };
+  if (st.draft !== null && st.draft.trim() !== "") return { group: "progress", glyph: "◐", text: "reply drafted", tone: "accent" };
+  if (st.triage === "address") return { group: "todo", glyph: "●", text: "to address", tone: "warn" };
+  return { group: "todo", glyph: "○", text: "new", tone: "muted" };
+}
+
 function commentTitle(e: CommentEntry): string {
   if (e.state.assessment !== null) return e.state.assessment.title;
   const text = e.firstBody.replace(/\s+/g, " ").trim();
@@ -2897,12 +2926,12 @@ function CommentPager({
   const selected = sorted.find((e) => e.item === selectedItem) ?? sorted[0];
   const index = sorted.findIndex((e) => e.item === selected?.item);
   if (selected === undefined) return null;
-  const label = (e: CommentEntry, n: number) =>
-    `#${n} ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author})`;
-  const groups: Array<[string, CommentEntry[]]> = [
-    ["Open", sorted.filter((e) => !e.resolved)],
-    ["Resolved", sorted.filter((e) => e.resolved)],
-  ];
+  const label = (e: CommentEntry, n: number) => {
+    const st = commentStatus(e);
+    return `${st.glyph} #${n} ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author}) · ${st.text}`;
+  };
+  const groups: Array<[string, CommentEntry[]]> = COMMENT_GROUPS.map(([g, name]) => [name, sorted.filter((e) => commentStatus(e).group === g)]);
+  const counts = COMMENT_GROUPS.map(([g, name]) => [name, sorted.filter((e) => commentStatus(e).group === g).length] as const).filter(([, n]) => n > 0);
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2">
@@ -2939,6 +2968,13 @@ function CommentPager({
         >
           <Icon name="ChevronRight" className="size-3.5" />
         </Button>
+      </div>
+      <div className="flex flex-wrap gap-x-3 text-[11px] text-muted-foreground">
+        {counts.map(([name, n]) => (
+          <span key={name}>
+            {name}: <span className="font-medium text-foreground">{n}</span>
+          </span>
+        ))}
       </div>
       {render(selected, index + 1)}
     </div>
@@ -3008,7 +3044,15 @@ function CommentCard({
           </span>
         </span>
         {t?.isOutdated === true && <Chip tone="warn">outdated</Chip>}
-        {entry.resolved && <Chip tone="good">resolved</Chip>}
+        {(() => {
+          const st = commentStatus(entry);
+          return (
+            <Chip tone={st.tone}>
+              {st.glyph} {st.text}
+            </Chip>
+          );
+        })()}
+        {entry.resolved && commentStatus(entry).text !== "resolved" && <Chip tone="good">resolved</Chip>}
       </div>
       <div className="space-y-2 border-t border-border px-3 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">

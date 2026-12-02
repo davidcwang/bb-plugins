@@ -2392,9 +2392,18 @@ export default async function plugin(bb: BbPluginApi) {
     await git(wt.path, ["push", "--quiet", "origin", `HEAD:refs/heads/${wt.headRefName}`]);
     await git(wt.path, ["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${wt.headRefName}:refs/remotes/origin/${wt.headRefName}`]);
     await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)), refreshedAt: new Date().toISOString() });
-    await mutateAllFixes(ref, (f) => {
-      if (f.status === "applied") f.pushedAt = new Date().toISOString();
-    });
+    // Pushed fixes are done: mark them, and move their comments to "done".
+    {
+      const state = await readState(ref);
+      const now = new Date().toISOString();
+      for (const it of Object.values(state.items)) {
+        if (it.fix?.status === "applied" && (it.fix.pushedAt ?? null) === null) {
+          it.fix.pushedAt = now;
+          if (it.triage !== "wont-fix") it.triage = "done";
+        }
+      }
+      await bb.storage.kv.set(stateKey(ref), state);
+    }
     startDetailSync(ref);
     realtimePing(ref);
     return { detail: `Pushed ${after.ahead} commit(s) to ${wt.headRefName}.` };
