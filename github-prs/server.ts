@@ -52,6 +52,10 @@ import {
   type ReviewThread,
   type ReviewWorktree,
   reviewWorktreeSchema,
+  VALIDATION_KINDS,
+  type ValidationKind,
+  type ValidationState,
+  validationStateSchema,
   type Walkthrough,
 } from "./shared";
 
@@ -179,11 +183,26 @@ export const rpcContract = defineRpcContract({
   checkout_get: { input: prRefSchema, output: checkoutSchema.nullable() },
   workspace_get: {
     input: prRefSchema,
-    output: z.object({ workspace: reviewWorktreeSchema.nullable(), patch: z.string() }),
+    output: z.object({
+      workspace: reviewWorktreeSchema.nullable(),
+      patch: z.string(),
+      /** What is committed locally but not pushed (origin/<head>..HEAD). */
+      unpushedPatch: z.string(),
+      fingerprint: z.string(),
+      validation: validationStateSchema,
+    }),
   },
-  workspace_push: {
+  workspace_commit: {
     input: z.object({ ref: prRefSchema, message: z.string().min(1).max(2000) }),
     output: z.object({ detail: z.string() }),
+  },
+  workspace_push: {
+    input: prRefSchema,
+    output: z.object({ detail: z.string() }),
+  },
+  validate_start: {
+    input: z.object({ ref: prRefSchema, kind: z.enum(VALIDATION_KINDS) }),
+    output: validationStateSchema,
   },
   workspace_discard: { input: prRefSchema, output: z.object({ ok: z.literal(true) }) },
 });
@@ -1253,7 +1272,7 @@ export default async function plugin(bb: BbPluginApi) {
       ghprItem: item,
     });
     return mutateItem(ref, item, (it) => {
-      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null };
+      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null, conflict: null };
     });
   }
 
@@ -1766,6 +1785,65 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: "ghpr_report_validation",
+    description:
+      "Report the result of re-reviewing or testing the PR workspace's local changes (kind from your prompt). The author sees it in the PR panel before pushing.",
+    presentation: { label: { pending: "Reporting validation", completed: "Reported validation" } },
+    parameters: z.object({
+      kind: z.enum(VALIDATION_KINDS),
+      verdict: z.enum(["pass", "warn", "fail"]),
+      summary: z.string().min(1).max(4000),
+      checks: z
+        .array(
+          z.object({
+            name: z.string().min(1).max(200),
+            command: z.string().max(2000).default(""),
+            status: z.enum(["pass", "fail", "skipped"]),
+            output: z.string().max(12_000).default(""),
+          }),
+        )
+        .max(30)
+        .default([]),
+      findings: z
+        .array(
+          z.object({
+            path: z.string().min(1),
+            startLine: z.number().int().positive(),
+            endLine: z.number().int().positive(),
+            severity: z.enum(["blocker", "issue", "nit"]),
+            note: z.string().min(1).max(3000),
+          }),
+        )
+        .max(30)
+        .default([]),
+    }),
+    async execute(input, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        const kind = (typeof meta.ghprValidate === "string" ? meta.ghprValidate : input.kind) as ValidationKind;
+        const ok = await mutateValidation(ref, (v) => {
+          const run = v[kind];
+          if (run === null || run.threadId !== threadId) return false;
+          run.status = "done";
+          run.finishedAt = new Date().toISOString();
+          run.verdict = input.verdict;
+          run.summary = input.summary;
+          run.checks = input.checks;
+          run.findings = input.findings.map((f) => ({ ...f, endLine: Math.max(f.endLine, f.startLine) }));
+          run.error = null;
+          return true;
+        });
+        if (!ok) return toolError("This run was superseded by a newer one; nothing recorded.");
+        return "Reported to the PR panel.";
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
     name: "ghpr_publish_draft",
     description: "Publish the drafted reply to the PR review comment this thread is working on (item id from your prompt). The author edits and posts it from the PR panel.",
     presentation: { label: { pending: "Publishing draft reply", completed: "Published draft reply" } },
@@ -1835,6 +1913,7 @@ export default async function plugin(bb: BbPluginApi) {
             threadId,
             appliedAt: null,
             pushedAt: null,
+            conflict: null,
           };
         });
         return "Proposed fix published to the PR panel.";
@@ -2194,6 +2273,14 @@ export default async function plugin(bb: BbPluginApi) {
           "You are a read-only worker building a ground-up walkthrough of one PR. Publish it with one ghpr_publish_walkthrough call; never edit files, never run git write commands, never post to GitHub.",
       };
     }
+    if (kind === "validate") {
+      return {
+        tools: ["ghpr_report_validation"],
+        skills: [],
+        instructions:
+          "You validate the local changes in one PR's workspace before the author pushes them: re-review them or run the project's checks, then report once with ghpr_report_validation. Never edit tracked files, never commit or push, never copy the repo elsewhere, never post to GitHub.",
+      };
+    }
     if (kind === "discuss") {
       return {
         tools: ["ghpr_publish_draft", "ghpr_publish_fix", "ghpr_update_finding"],
@@ -2236,6 +2323,20 @@ export default async function plugin(bb: BbPluginApi) {
       const review = (await readState(ref)).review;
       if (review?.locating === true && review.locateThreadId === threadId) {
         await mutateReview(ref, (r) => void (r.locating = false));
+      }
+      return;
+    }
+    if (kind === "validate") {
+      const vk = meta.ghprValidate === "tests" ? "tests" : "review";
+      const v = await readValidation(ref);
+      if (v[vk]?.status === "running" && v[vk]?.threadId === threadId) {
+        await mutateValidation(ref, (x) => {
+          const run = x[vk];
+          if (run === null) return;
+          run.status = "failed";
+          run.error = "The worker finished without reporting. Open its thread to see why, or run it again.";
+          run.finishedAt = new Date().toISOString();
+        });
       }
       return;
     }
@@ -2335,6 +2436,8 @@ export default async function plugin(bb: BbPluginApi) {
     try {
       await git(dir, ["apply", "--3way", "--whitespace=nowarn", file]);
     } catch (cause) {
+      await unlink(file).catch(() => undefined);
+      await recheckFixes(ref);
       return { applied: false, detail: describe(cause) };
     } finally {
       await unlink(file).catch(() => undefined);
@@ -2347,11 +2450,61 @@ export default async function plugin(bb: BbPluginApi) {
         it.fix.appliedAt = new Date().toISOString();
       }
     });
+    await recheckFixes(ref);
     realtimePing(ref);
     return {
       applied: true,
       detail: `${worktree !== null ? "Applied to the PR workspace" : "Applied to your checkout"} ${dir}.\n${status}`,
     };
+  }
+
+  /** Files a unified patch touches (new-side paths). */
+  function patchFiles(patch: string): string[] {
+    const out = new Set<string>();
+    for (const m of patch.matchAll(/^\+\+\+ (?:b\/)?(.+)$/gm)) if (m[1].trim() !== "/dev/null") out.add(m[1].trim());
+    return [...out];
+  }
+
+  /**
+   * Re-check every proposed (ready) fix against the workspace as it is now, so a
+   * fix that another applied fix has invalidated is flagged before Apply fails.
+   */
+  async function recheckFixes(ref: PrRef): Promise<void> {
+    const dir = await codeDirFor(ref);
+    if (dir === null) return;
+    const state = await readState(ref);
+    const appliedFiles = new Map<string, string>(); // path -> item whose applied fix touched it
+    for (const [item, it] of Object.entries(state.items)) {
+      if (it.fix?.status === "applied" && (it.fix.pushedAt ?? null) === null) for (const f of patchFiles(it.fix.patch)) appliedFiles.set(f, item);
+    }
+    let changed = false;
+    for (const [item, it] of Object.entries(state.items)) {
+      const fix = it.fix;
+      if (fix === null || fix === undefined || fix.status !== "ready") continue;
+      const file = join(tmpdir(), `ghpr-${randomUUID()}.patch`);
+      await writeFile(file, fix.patch.endsWith("\n") ? fix.patch : `${fix.patch}\n`, "utf8");
+      let conflict: string | null = null;
+      try {
+        await git(dir, ["apply", "--check", "--whitespace=nowarn", file]);
+      } catch (cause) {
+        const overlap = patchFiles(fix.patch).filter((f) => appliedFiles.has(f) && appliedFiles.get(f) !== item);
+        conflict =
+          overlap.length > 0
+            ? `Another applied fix already changed ${overlap.map((f) => f.split("/").pop()).join(", ")}, so this patch no longer applies on top of it.`
+            : `It no longer applies to the workspace's current code: ${describe(cause).split("\n").find((l) => l.startsWith("error:")) ?? describe(cause)}`;
+      } finally {
+        await unlink(file).catch(() => undefined);
+      }
+      if ((fix.conflict ?? null) !== conflict) {
+        fix.conflict = conflict;
+        changed = true;
+      }
+      void item;
+    }
+    if (changed) {
+      await bb.storage.kv.set(stateKey(ref), state);
+      realtimePing(ref);
+    }
   }
 
   /** The workspace's local changes as one patch (tracked edits plus new files). */
@@ -2368,26 +2521,66 @@ export default async function plugin(bb: BbPluginApi) {
     return parts.filter((p) => p.trim() !== "").join("\n");
   }
 
-  async function workspaceGet(ref: PrRef): Promise<{ workspace: ReviewWorktree | null; patch: string }> {
-    const wt = await readWorktree(ref);
-    if (wt === null) return { workspace: null, patch: "" };
-    return { workspace: wt, patch: wt.changes.length > 0 ? await workspacePatch(wt.path) : "" };
+  /**
+   * The pushed head plus everything on top of it (committed or not): identifies
+   * which code a validation run checked. Committing doesn't change it; editing does.
+   */
+  async function workspaceFingerprint(wt: ReviewWorktree): Promise<string> {
+    const { createHash } = await import("node:crypto");
+    const base = wt.upstreamSha !== "" ? wt.upstreamSha : "HEAD";
+    const tracked = await git(wt.path, ["-c", "core.quotepath=off", "diff", base]).catch(() => "");
+    const untracked = (await git(wt.path, ["ls-files", "--others", "--exclude-standard"]).catch(() => "")).split("\n").filter((l) => l.trim() !== "");
+    const extra = await Promise.all(untracked.map((p) => gitDiffNoIndex(wt.path, p)));
+    return createHash("sha1").update(`${base}\n${tracked}\n${extra.join("\n")}`).digest("hex").slice(0, 16);
   }
 
-  async function workspacePush(ref: PrRef, message: string): Promise<{ detail: string }> {
+  const validationKey = (ref: PrRef) => `validation:${prKey(ref)}`;
+  async function readValidation(ref: PrRef): Promise<ValidationState> {
+    return validationStateSchema.parse((await bb.storage.kv.get<ValidationState>(validationKey(ref))) ?? {});
+  }
+  async function mutateValidation<T>(ref: PrRef, fn: (v: ValidationState) => T): Promise<T> {
+    const v = await readValidation(ref);
+    const out = fn(v);
+    await bb.storage.kv.set(validationKey(ref), v);
+    realtimePing(ref);
+    return out;
+  }
+
+  async function workspaceGet(ref: PrRef) {
+    const wt = await readWorktree(ref);
+    const validation = await readValidation(ref);
+    void recheckFixes(ref).catch(() => undefined);
+    if (wt === null) return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation };
+    const patch = wt.changes.length > 0 ? await workspacePatch(wt.path) : "";
+    const unpushedPatch =
+      wt.ahead > 0 && wt.upstreamSha !== "" ? await git(wt.path, ["-c", "core.quotepath=off", "diff", `${wt.upstreamSha}..HEAD`]).catch(() => "") : "";
+    return { workspace: wt, patch, unpushedPatch, fingerprint: await workspaceFingerprint(wt), validation };
+  }
+
+  async function workspaceCommit(ref: PrRef, message: string): Promise<{ detail: string }> {
     const wt = await readWorktree(ref);
     if (wt === null) throw new Error("This PR has no workspace.");
-    if (wt.changes.length > 0) {
-      await git(wt.path, ["add", "-A"]);
-      await git(wt.path, ["commit", "--quiet", "-m", message]);
-    }
+    if (wt.changes.length === 0) throw new Error("Nothing to commit.");
+    await git(wt.path, ["add", "-A"]);
+    await git(wt.path, ["commit", "--quiet", "-m", message]);
     const after = await inspectWorktree(wt.path, wt.headRefName);
-    if (after.ahead === 0) throw new Error("Nothing to push.");
-    if (after.behind) {
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...after });
+    realtimePing(ref);
+    const sha = after.headSha.slice(0, 10);
+    return { detail: `Committed ${sha} in the PR workspace (not pushed).` };
+  }
+
+  async function workspacePush(ref: PrRef): Promise<{ detail: string }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    if (wt.changes.length > 0) throw new Error("There are uncommitted changes in the workspace — commit them first.");
+    if (wt.ahead === 0) throw new Error("Nothing to push.");
+    if (wt.behind) {
       throw new Error(
-        `The PR branch moved on GitHub (now ${after.upstreamSha.slice(0, 12)}) since these changes were made; the push would be rejected. Discard and re-apply, or rebase in ${wt.path} yourself.`,
+        `The PR branch moved on GitHub (now ${wt.upstreamSha.slice(0, 12)}) since these changes were made; the push would be rejected. Discard and re-apply, or rebase in ${wt.path} yourself.`,
       );
     }
+    const ahead = wt.ahead;
     // Plain fast-forward push of the detached HEAD to the PR branch; never forced.
     await git(wt.path, ["push", "--quiet", "origin", `HEAD:refs/heads/${wt.headRefName}`]);
     await git(wt.path, ["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${wt.headRefName}:refs/remotes/origin/${wt.headRefName}`]);
@@ -2404,9 +2597,71 @@ export default async function plugin(bb: BbPluginApi) {
       }
       await bb.storage.kv.set(stateKey(ref), state);
     }
+    await recheckFixes(ref);
     startDetailSync(ref);
     realtimePing(ref);
-    return { detail: `Pushed ${after.ahead} commit(s) to ${wt.headRefName}.` };
+    return { detail: `Pushed ${ahead} commit(s) to ${wt.headRefName}.` };
+  }
+
+  /** Re-review the workspace's local changes, or run the project's checks on them. */
+  async function startValidation(ref: PrRef, kind: ValidationKind): Promise<ValidationState> {
+    const detail = await getDetail(ref);
+    const wt = await ensureWorktree(ref, detail.summary);
+    if (wt === null) throw new Error("This PR has no workspace (no local clone of the repo under the repos directory).");
+    const current = await readValidation(ref);
+    if (current[kind]?.status === "running") return current;
+    const fingerprint = await workspaceFingerprint(wt);
+    const key = prKey(ref);
+    const state = await readState(ref);
+    const applied = Object.entries(state.items)
+      .filter(([, it]) => it.fix !== null && it.fix !== undefined && it.fix.status === "applied")
+      .map(([item, it]) => `- ${item}: ${it.fix?.summary.replace(/\s+/g, " ").slice(0, 400)}`);
+    const local =
+      wt.changes.length > 0 || wt.ahead > 0
+        ? `The author's local changes on top of the pushed PR are \`git -C ${wt.path} diff ${wt.upstreamSha || "HEAD"}\` (committed-but-unpushed plus uncommitted edits; new files show in \`git -C ${wt.path} status\`).`
+        : `There are no local changes in the workspace right now; validate the PR as pushed.`;
+    const common = [
+      prContextText(detail, wt),
+      local,
+      applied.length > 0 ? `Fixes applied from the panel (each addresses a review comment):\n${applied.join("\n")}` : null,
+    ];
+    const prompt =
+      kind === "review"
+        ? [
+            `Re-review GitHub PR ${key} now that the author has made changes in the PR workspace, before they push them.`,
+            ...common,
+            `Run the code-review skill from the workspace: invoke the Skill tool with skill "code-review" and args "high", working from ${JSON.stringify(wt.path)} (with no target it reviews the working tree's uncommitted diff; if the changes are already committed locally, review \`git diff ${wt.upstreamSha || "HEAD"}\` instead). Then check, beyond what the skill reports: does each applied fix actually address its comment; do the changes break or contradict anything else in the PR (callers, tests, docs); anything left half-done.`,
+            `Report once with ghpr_report_validation (kind "review"): verdict "pass" (ready to push), "warn" (pushable but worth a look), or "fail" (should not be pushed as is); a 2–5 sentence summary; and findings — { path, startLine, endLine, severity: blocker|issue|nit, note } on head-side lines of the workspace files. No findings is a fine answer. Then reply with one line and stop.`,
+          ]
+        : [
+            `Validate the code in the PR workspace for GitHub PR ${key} by running its checks before the author pushes.`,
+            ...common,
+            `Work out how this project builds and tests (Makefile, go.mod / package.json / pyproject, the CI workflows in .github/workflows, README). Run, from ${JSON.stringify(wt.path)}: the build; the linters/vet the project uses; and the tests for the packages the PR and the local changes touch (run the whole suite too if it is reasonably fast). Never edit tracked files, never commit, never copy the repo elsewhere — build caches outside the repo are fine. If a check needs something this environment doesn't have (Docker, a database, network access, credentials), don't fake it: mark it "skipped" with the reason and the exact command the author can run.`,
+            `Report once with ghpr_report_validation (kind "tests"): checks — { name, command, status: pass|fail|skipped, output } with the failing output trimmed to what matters (or why it was skipped); verdict "pass" (everything that could run passed), "warn" (passed but something was skipped), or "fail"; a 1–3 sentence summary; and findings for failures you can pin to a line. Then reply with one line and stop.`,
+          ];
+    const threadId = await spawnWorker(`${kind === "review" ? "Re-review" : "Run checks"}: ${key}`, prompt.filter((x): x is string => x !== null).join("\n\n"), {
+      ghprKind: "validate",
+      ghprPr: key,
+      ghprValidate: kind,
+    });
+    const model = await resolveRunModel(threadId);
+    return mutateValidation(ref, (v) => {
+      v[kind] = {
+        kind,
+        status: "running",
+        threadId,
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        fingerprint,
+        verdict: null,
+        summary: "",
+        checks: [],
+        findings: [],
+        error: null,
+        model,
+      };
+      return v;
+    });
   }
 
   async function workspaceDiscard(ref: PrRef): Promise<{ ok: true }> {
@@ -2422,6 +2677,7 @@ export default async function plugin(bb: BbPluginApi) {
         f.appliedAt = null;
       }
     });
+    await recheckFixes(ref);
     realtimePing(ref);
     return { ok: true };
   }
@@ -2505,7 +2761,9 @@ export default async function plugin(bb: BbPluginApi) {
     },
     fix_apply: ({ ref, item }) => applyFix(ref, item),
     workspace_get: (ref) => workspaceGet(ref),
-    workspace_push: ({ ref, message }) => workspacePush(ref, message),
+    workspace_commit: ({ ref, message }) => workspaceCommit(ref, message),
+    workspace_push: (ref) => workspacePush(ref),
+    validate_start: ({ ref, kind }) => startValidation(ref, kind),
     workspace_discard: (ref) => workspaceDiscard(ref),
     fix_discard: ({ ref, item }) => mutateItem(ref, item, (it) => void (it.fix = null)),
     checkout_get: (ref) => checkoutFor(ref, null),

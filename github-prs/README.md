@@ -29,8 +29,15 @@ that copy, fixes are generated against it and applied into it, and workers are
 told never to copy the repo anywhere else, so everything refers to the same
 code. Before each run it is moved to the fetched PR head, but only while it
 has no local changes. The bar at the top of a PR shows applied, unpushed
-changes, with "Commit & push" (a normal push to the PR branch, never forced)
-and "Discard". It is removed when the PR leaves the list. Your own checkout is
+changes and walks through them in order: review the diff, **Re-review**
+(the code-review skill on the local changes, plus a check that each applied
+fix addresses its comment) and **Build & tests** (the project's own build,
+lint, and test commands, run in the workspace; results go stale when the
+code changes), **Commit locally**, then a separate, confirmed **Push** (a
+normal push to the PR branch, never forced). Proposed fixes are re-checked
+against the workspace whenever it changes; one that another applied fix has
+invalidated is flagged with "Rebuild on top of workspace" instead of failing
+on Apply. It is removed when the PR leaves the list. Your own checkout is
 never switched, pulled, or written to.
 
 CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`.

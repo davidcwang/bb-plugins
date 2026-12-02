@@ -145,6 +145,8 @@ export const fixSchema = z.object({
   appliedAt: z.string().nullable(),
   /** When the workspace holding it was pushed to the PR branch. */
   pushedAt: z.string().nullable().default(null),
+  /** Set when a ready fix no longer applies to the PR workspace (another applied fix changed its files): why. */
+  conflict: z.string().nullable().default(null),
 });
 export type Fix = z.infer<typeof fixSchema>;
 
@@ -381,6 +383,47 @@ export const reviewWorktreeSchema = z.object({
   behind: z.boolean().default(false),
 });
 export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
+
+// ---- validation of the workspace's local changes (re-review, tests) ----
+export const VALIDATION_KINDS = ["review", "tests"] as const;
+export type ValidationKind = (typeof VALIDATION_KINDS)[number];
+export const validationCheckSchema = z.object({
+  name: z.string(),
+  command: z.string(),
+  status: z.enum(["pass", "fail", "skipped"]),
+  /** Relevant output: failures, or why it was skipped. */
+  output: z.string().default(""),
+});
+export type ValidationCheck = z.infer<typeof validationCheckSchema>;
+export const validationFindingSchema = z.object({
+  path: z.string(),
+  startLine: z.number(),
+  endLine: z.number(),
+  severity: z.enum(["blocker", "issue", "nit"]),
+  note: z.string(),
+});
+export type ValidationFinding = z.infer<typeof validationFindingSchema>;
+export const validationRunSchema = z.object({
+  kind: z.enum(VALIDATION_KINDS),
+  status: z.enum(["running", "done", "failed"]),
+  threadId: z.string().nullable(),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  /** Fingerprint of the workspace (HEAD + local diff) the run checked; differs once the code changes. */
+  fingerprint: z.string(),
+  verdict: z.enum(["pass", "warn", "fail"]).nullable(),
+  summary: z.string(),
+  checks: z.array(validationCheckSchema).default([]),
+  findings: z.array(validationFindingSchema).default([]),
+  error: z.string().nullable(),
+  model: runModelSchema.nullable().default(null),
+});
+export type ValidationRun = z.infer<typeof validationRunSchema>;
+export const validationStateSchema = z.object({
+  review: validationRunSchema.nullable().default(null),
+  tests: validationRunSchema.nullable().default(null),
+});
+export type ValidationState = z.infer<typeof validationStateSchema>;
 
 export const prDetailSchema = z.object({
   summary: prSummarySchema,

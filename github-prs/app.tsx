@@ -38,6 +38,9 @@ import {
   type ItemState,
   type PrDetail,
   type ReviewWorktree,
+  type ValidationKind,
+  type ValidationRun,
+  type ValidationState,
   type PrFile,
   type PrRef,
   type PrSummary,
@@ -765,6 +768,11 @@ function FixFiles({ patch, notes, storageKey }: { patch: string; notes: FixNote[
 }
 
 /** The Proposed fix tab: status and actions on top, files + notes, actions repeated at the bottom. */
+/** Regeneration guidance for a fix that no longer applies because other fixes landed first. */
+function rebuildGuidance(conflict: string | null): string {
+  return `Rebuild this fix on top of the PR workspace as it is NOW: it already contains other fixes applied from the panel (see \`git diff HEAD\` in the workspace) that touch the same files${conflict === null ? "" : ` — ${conflict}`}. Keep the same intent and scope as the previous proposal, integrate with those changes rather than undoing them, and generate the patch against the files exactly as they are on disk there.`;
+}
+
 function FixPanel({
   rpc,
   refObj,
@@ -803,16 +811,24 @@ function FixPanel({
       }),
     );
   const regenerate = () => act("fix", () => rpc.call("fix_start", { ref: refObj, item, guidance: "" }));
+  const conflict = fix.status === "ready" ? (fix.conflict ?? null) : null;
+  const rebuild = () => act("fix", () => rpc.call("fix_start", { ref: refObj, item, guidance: rebuildGuidance(conflict) }));
   const ready = fix.status === "ready";
   const actions = (
     <div className="flex flex-wrap items-center gap-2">
-      {ready && (
+      {ready && conflict !== null && (
+        <Button size="sm" disabled={busy !== null} onClick={rebuild}>
+          {busy === "fix" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="RefreshCw" className="size-3.5" />}
+          Rebuild on top of workspace
+        </Button>
+      )}
+      {ready && conflict === null && (
         <Button size="sm" disabled={busy !== null} onClick={apply}>
           {busy === "apply" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
           Apply to workspace
         </Button>
       )}
-      {fix.status !== "pending" && (
+      {fix.status !== "pending" && conflict === null && (
         <Button variant="outline" size="sm" disabled={busy !== null} onClick={regenerate}>
           <Icon name="RefreshCw" className="size-3.5" />
           {fix.status === "failed" ? "Retry" : "Regenerate"}
@@ -840,9 +856,15 @@ function FixPanel({
   );
   return (
     <div className="space-y-2">
+      {conflict !== null && (
+        <div className="rounded-md border border-yellow-500/50 bg-yellow-500/10 px-3 py-2 text-xs">
+          <span className="font-medium">Out of date with the workspace.</span> {conflict} “Rebuild on top of workspace” regenerates this fix against
+          the code as it is now (other applied fixes included), keeping the same intent.
+        </div>
+      )}
       <div className="flex flex-wrap items-center gap-2 text-xs">
         {fix.status === "pending" && <Spinner label="Generating a fix — reading the code and checking the patch applies…" />}
-        {fix.status === "ready" && <Chip tone="accent">ready to apply</Chip>}
+        {fix.status === "ready" && (conflict === null ? <Chip tone="accent">ready to apply</Chip> : <Chip tone="warn">conflicts with workspace</Chip>)}
         {fix.status === "applied" && <Chip tone="good">{(fix.pushedAt ?? null) !== null ? "pushed" : "applied"} {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
         {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
       </div>
@@ -998,9 +1020,13 @@ function ItemWorkbench({
   // Rendered above and below the patch so neither end needs scrolling.
   const fixActions = (
     <div className="flex items-center gap-2">
-      <Button size="sm" disabled={busy !== null} onClick={() => act("apply", () => rpc.call("fix_apply", { ref: refObj, item }))}>
+      <Button
+        size="sm"
+        disabled={busy !== null || (fix?.conflict ?? null) !== null}
+        onClick={() => act("apply", () => rpc.call("fix_apply", { ref: refObj, item }))}
+      >
         {busy === "apply" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
-        Apply to workspace
+        {(fix?.conflict ?? null) !== null ? "Conflicts with workspace" : "Apply to workspace"}
       </Button>
       <Button
         variant="outline"
@@ -1975,19 +2001,27 @@ const detailMemo = new Map<string, PrDetail>();
 
 /**
  * The PR workspace: the one copy of the PR's code every review, discussion, and
- * fix shares. Fixes are applied here; this bar shows what's applied and pushes
- * it to the PR branch (or throws it away).
+ * fix shares. Fixes are applied here; this bar shows what's applied, re-reviews
+ * and tests it, commits it, and (separately) pushes it to the PR branch.
  */
 function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj: PrRef; hasCheckout: boolean; onError: (m: string) => void }) {
-  const [data, setData] = useState<{ workspace: ReviewWorktree | null; patch: string } | null>(null);
-  const [open, setOpen] = useState(false);
-  const [message, setMessage] = useState("");
-  const [busy, setBusy] = useState<"push" | "discard" | null>(null);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
-  const [done, setDone] = useState<string | null>(null);
+  type Data = {
+    workspace: ReviewWorktree | null;
+    patch: string;
+    unpushedPatch: string;
+    fingerprint: string;
+    validation: ValidationState;
+  };
+  const [data, setData] = useState<Data | null>(null);
   const key = prKey(refObj);
+  const [open, setOpen] = useRemembered<boolean>(`ghpr:${key}:workspace:open`, true);
+  const [view, setView] = useState<"uncommitted" | "unpushed">("uncommitted");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<"discard" | "push" | null>(null);
+  const [done, setDone] = useState<string | null>(null);
   const load = useCallback(() => {
-    rpc.call("workspace_get", refObj).then(setData, () => undefined);
+    rpc.call("workspace_get", refObj).then((d) => setData(d as Data), () => undefined);
   }, [rpc, key]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => load(), [load]);
   useRealtime(CHANGED, (payload: unknown) => {
@@ -2003,13 +2037,28 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
   }
   const files = ws.changes.length;
   const pending = files > 0 || ws.ahead > 0;
-  const act = (label: "push" | "discard", work: () => Promise<unknown>) => {
+  const validation = data?.validation ?? { review: null, tests: null };
+  const fresh = (r: ValidationRun | null) => r !== null && r.status === "done" && r.fingerprint === data?.fingerprint;
+  const act = (label: string, work: () => Promise<unknown>) => {
     setBusy(label);
+    setDone(null);
     work()
       .then(() => load())
       .catch((c) => onError(describe(c)))
       .finally(() => setBusy(null));
   };
+  const validate = (kind: ValidationKind) => act(kind, () => rpc.call("validate_start", { ref: refObj, kind }));
+  const notes: FixNote[] = [validation.review, validation.tests]
+    .filter((r): r is ValidationRun => fresh(r))
+    .flatMap((r) => r.findings.map((f) => ({ path: f.path, startLine: f.startLine, endLine: f.endLine, note: `${f.severity.toUpperCase()}: ${f.note}` })));
+  const shownPatch = view === "unpushed" ? (data?.unpushedPatch ?? "") : (data?.patch ?? "");
+  const pushWarnings = [
+    !fresh(validation.review) && "not re-reviewed since the last change",
+    !fresh(validation.tests) && "checks not run since the last change",
+    fresh(validation.review) && validation.review?.verdict === "fail" && "re-review says don't push as is",
+    fresh(validation.tests) && validation.tests?.verdict === "fail" && "checks failed",
+  ].filter((x): x is string => typeof x === "string");
+
   return (
     <div className={cn("mt-2 rounded-md border px-3 py-2 text-[11px]", pending ? "border-primary/40 bg-primary/5" : "border-border")}>
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -2022,18 +2071,17 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
         <div className="flex-1" />
         {pending ? (
           <>
-            <Chip tone="accent">
-              {files > 0 ? `${files} file${files === 1 ? "" : "s"} changed` : ""}
-              {files > 0 && ws.ahead > 0 ? " · " : ""}
-              {ws.ahead > 0 ? `${ws.ahead} commit${ws.ahead === 1 ? "" : "s"} unpushed` : files > 0 ? ", not pushed" : ""}
-            </Chip>
-            <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={() => setOpen((v) => !v)}>
-              {open ? "Hide changes" : "Review & push"}
-            </Button>
+            {files > 0 && <Chip tone="accent">{files} file{files === 1 ? "" : "s"} uncommitted</Chip>}
+            {ws.ahead > 0 && <Chip tone="accent">{ws.ahead} commit{ws.ahead === 1 ? "" : "s"} not pushed</Chip>}
+            <ValidationChip label="re-review" run={validation.review} fresh={fresh(validation.review)} />
+            <ValidationChip label="checks" run={validation.tests} fresh={fresh(validation.tests)} />
           </>
         ) : (
           <span className="text-muted-foreground">in sync with the PR — every discussion and fix reads this copy</span>
         )}
+        <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={() => setOpen(!open)}>
+          {open ? "Hide" : pending ? "Validate & push" : "Validate"}
+        </Button>
       </div>
       {ws.behind && (
         <p className="mt-1 text-yellow-600 dark:text-yellow-400">
@@ -2041,59 +2089,284 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
         </p>
       )}
       {done !== null && <p className="mt-1 text-green-600 dark:text-green-400">{done}</p>}
-      {open && pending && (
-        <div className="mt-2 space-y-2">
-          {data !== null && data.patch.trim() !== "" && <FixFiles patch={data.patch} notes={[]} storageKey={`ghpr:${key}:workspace`} />}
-          <div className="flex flex-wrap items-center gap-2">
-            {files > 0 && (
-              <Input
-                value={message}
-                onChange={(e) => setMessage(e.target.value)}
-                placeholder="Commit message"
-                className="h-7 min-w-64 flex-1 text-xs"
+      {open && (
+        <div className="mt-3 space-y-4">
+          {/* 1. changes */}
+          {pending && (
+            <section className="space-y-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">1 · Changes</span>
+                <div className="inline-flex overflow-hidden rounded-md border border-border">
+                  {(
+                    [
+                      ["uncommitted", `Uncommitted (${files})`, files > 0],
+                      ["unpushed", `Committed, not pushed (${ws.ahead})`, ws.ahead > 0],
+                    ] as const
+                  ).map(([id, label, enabled]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      disabled={!enabled}
+                      onClick={() => setView(id)}
+                      className={cn(
+                        "px-2 py-0.5 text-[11px]",
+                        view === id ? "bg-primary/15 text-primary" : "text-muted-foreground hover:bg-accent",
+                        !enabled && "cursor-not-allowed opacity-40",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {notes.length > 0 && <span className="text-muted-foreground">validation notes shown inline</span>}
+              </div>
+              {shownPatch.trim() !== "" ? (
+                <FixFiles patch={shownPatch} notes={notes} storageKey={`ghpr:${key}:workspace:${view}`} />
+              ) : (
+                <p className="text-muted-foreground">{view === "uncommitted" ? "No uncommitted changes." : "Nothing committed locally."}</p>
+              )}
+            </section>
+          )}
+
+          {/* 2. validate */}
+          <section className="space-y-2">
+            <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{pending ? "2 · " : ""}Validate</div>
+            <div className="grid gap-2 lg:grid-cols-2">
+              <ValidationCard
+                title="Re-review"
+                blurb="Runs /code-review on the changes, checks each applied fix addresses its comment and doesn't break the rest of the PR."
+                run={validation.review}
+                fresh={fresh(validation.review)}
+                busy={busy === "review"}
+                onRun={() => validate("review")}
               />
-            )}
-            <Button
-              size="sm"
-              disabled={busy !== null || ws.behind || (files > 0 && message.trim() === "")}
-              onClick={() =>
-                act("push", () =>
-                  rpc.call("workspace_push", { ref: refObj, message: message.trim() || "Address review comments" }).then((r) => {
-                    setDone(r.detail);
-                    setMessage("");
-                    setOpen(false);
-                  }),
-                )
-              }
-            >
-              {busy === "push" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
-              {files > 0 ? `Commit & push to ${ws.headRefName}` : `Push to ${ws.headRefName}`}
-            </Button>
-            {confirmDiscard ? (
-              <>
-                <span className="text-destructive">Throw away {files > 0 ? "these changes" : "the unpushed commits"}?</span>
+              <ValidationCard
+                title="Build & tests"
+                blurb="Works out the project's build, lint, and test commands and runs them in the workspace; anything it can't run is listed with the command."
+                run={validation.tests}
+                fresh={fresh(validation.tests)}
+                busy={busy === "tests"}
+                onRun={() => validate("tests")}
+              />
+            </div>
+            <div className="flex justify-end">
+              <WorkerModelControl />
+            </div>
+          </section>
+
+          {/* 3. commit */}
+          {files > 0 && (
+            <section className="space-y-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">3 · Commit</div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  value={message}
+                  onChange={(e) => setMessage(e.target.value)}
+                  placeholder="Commit message"
+                  className="h-7 min-w-64 flex-1 text-xs"
+                />
                 <Button
-                  variant="outline"
                   size="sm"
-                  disabled={busy !== null}
-                  onClick={() => act("discard", () => rpc.call("workspace_discard", refObj).then(() => setConfirmDiscard(false)))}
+                  variant="outline"
+                  disabled={busy !== null || message.trim() === ""}
+                  onClick={() =>
+                    act("commit", () =>
+                      rpc.call("workspace_commit", { ref: refObj, message: message.trim() }).then((r) => {
+                        setDone(r.detail);
+                        setMessage("");
+                        setView("unpushed");
+                      }),
+                    )
+                  }
                 >
-                  Yes, discard
+                  {busy === "commit" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Check" className="size-3.5" />}
+                  Commit locally
                 </Button>
-                <Button variant="ghost" size="sm" onClick={() => setConfirmDiscard(false)}>
-                  Cancel
+              </div>
+              <p className="text-muted-foreground">Commits in the PR workspace only — nothing leaves your machine until you push.</p>
+            </section>
+          )}
+
+          {/* 4. push */}
+          {pending && (
+            <section className="space-y-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{files > 0 ? "4" : "3"} · Push</div>
+              {ws.ahead === 0 ? (
+                <p className="text-muted-foreground">Commit the changes first; then push them to {ws.headRefName} here.</p>
+              ) : (
+                <div className="space-y-1.5">
+                  {pushWarnings.length > 0 && (
+                    <p className="text-yellow-600 dark:text-yellow-400">Heads up: {pushWarnings.join(" · ")}.</p>
+                  )}
+                  {files > 0 && <p className="text-muted-foreground">Uncommitted changes stay behind — only the {ws.ahead} commit(s) get pushed.</p>}
+                  <div className="flex flex-wrap items-center gap-2">
+                    {confirm === "push" ? (
+                      <>
+                        <span>
+                          Push {ws.ahead} commit{ws.ahead === 1 ? "" : "s"} to <span className="font-mono">{ws.headRefName}</span> on GitHub?
+                        </span>
+                        <Button
+                          size="sm"
+                          disabled={busy !== null || ws.behind}
+                          onClick={() =>
+                            act("push", () =>
+                              rpc.call("workspace_push", refObj).then((r) => {
+                                setDone(r.detail);
+                                setConfirm(null);
+                              }),
+                            )
+                          }
+                        >
+                          {busy === "push" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
+                          Yes, push
+                        </Button>
+                        <Button variant="ghost" size="sm" onClick={() => setConfirm(null)}>
+                          Cancel
+                        </Button>
+                      </>
+                    ) : (
+                      <Button size="sm" disabled={busy !== null || ws.behind || files > 0 && ws.ahead === 0} onClick={() => setConfirm("push")}>
+                        <Icon name="Send" className="size-3.5" />
+                        Push to {ws.headRefName}
+                      </Button>
+                    )}
+                  </div>
+                  <p className="text-muted-foreground">A normal (never forced) push. Your own checkout isn't touched — pull the branch there if you want it locally.</p>
+                </div>
+              )}
+            </section>
+          )}
+
+          {pending && (
+            <div className="flex items-center gap-2 border-t border-border pt-2">
+              {confirm === "discard" ? (
+                <>
+                  <span className="text-destructive">Throw away all uncommitted changes and unpushed commits in the workspace?</span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={busy !== null}
+                    onClick={() => act("discard", () => rpc.call("workspace_discard", refObj).then(() => setConfirm(null)))}
+                  >
+                    Yes, discard
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => setConfirm(null)}>
+                    Cancel
+                  </Button>
+                </>
+              ) : (
+                <Button variant="ghost" size="sm" className="text-muted-foreground" disabled={busy !== null} onClick={() => setConfirm("discard")}>
+                  Discard workspace changes
                 </Button>
-              </>
-            ) : (
-              <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => setConfirmDiscard(true)}>
-                Discard
-              </Button>
-            )}
-          </div>
-          <p className="text-muted-foreground">
-            Pushes a normal (never forced) commit to the PR branch. Your own checkout isn't touched — pull the branch there if you want it locally.
-          </p>
+              )}
+            </div>
+          )}
         </div>
+      )}
+    </div>
+  );
+}
+
+function ValidationChip({ label, run, fresh }: { label: string; run: ValidationRun | null; fresh: boolean }) {
+  if (run === null) return <Chip>{label}: not run</Chip>;
+  if (run.status === "running") return <Chip tone="accent">{label}: running…</Chip>;
+  if (run.status === "failed") return <Chip tone="bad">{label}: errored</Chip>;
+  if (!fresh) return <Chip tone="warn">{label}: stale</Chip>;
+  const tone = run.verdict === "pass" ? "good" : run.verdict === "fail" ? "bad" : "warn";
+  return (
+    <Chip tone={tone}>
+      {label}: {run.verdict === "pass" ? "✓ pass" : run.verdict === "fail" ? "✕ fail" : "⚠ warn"}
+    </Chip>
+  );
+}
+
+function ValidationCard({
+  title,
+  blurb,
+  run,
+  fresh,
+  busy,
+  onRun,
+}: {
+  title: string;
+  blurb: string;
+  run: ValidationRun | null;
+  fresh: boolean;
+  busy: boolean;
+  onRun: () => void;
+}) {
+  const [showWorker, setShowWorker] = useState(false);
+  const [openCheck, setOpenCheck] = useState<number | null>(null);
+  const running = run?.status === "running";
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-card p-2.5">
+      <div className="flex items-center gap-2">
+        <span className="text-xs font-medium">{title}</span>
+        <ValidationChip label="result" run={run} fresh={fresh} />
+        <div className="flex-1" />
+        <Button size="sm" variant={run === null || !fresh ? "default" : "outline"} className="h-6 text-[11px]" disabled={busy || running} onClick={onRun}>
+          {busy || running ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="RefreshCw" className="size-3.5" />}
+          {running ? "Running…" : run === null ? "Run" : "Run again"}
+        </Button>
+      </div>
+      {run === null && <p className="text-muted-foreground">{blurb}</p>}
+      {run !== null && (
+        <>
+          <div className="text-[10px] text-muted-foreground">
+            {running ? `started ${ago(run.startedAt)}` : run.finishedAt !== null ? `finished ${ago(run.finishedAt)}` : ""}
+            {runModelLabel(run.model) !== null && ` · ${runModelLabel(run.model)}`}
+            {!fresh && run.status === "done" && " · the code changed since — run again"}
+          </div>
+          {run.error !== null && <p className="text-destructive">{run.error}</p>}
+          {run.summary !== "" && <Markdown content={run.summary} className="text-xs" />}
+          {run.checks.length > 0 && (
+            <div className="divide-y divide-border rounded border border-border">
+              {run.checks.map((c, i) => (
+                <div key={i}>
+                  <button type="button" onClick={() => setOpenCheck(openCheck === i ? null : i)} className="flex w-full items-center gap-2 px-2 py-1 text-left hover:bg-accent">
+                    <span className={cn("w-4 text-center", c.status === "pass" ? "text-green-600 dark:text-green-400" : c.status === "fail" ? "text-destructive" : "text-yellow-600 dark:text-yellow-400")}>
+                      {c.status === "pass" ? "✓" : c.status === "fail" ? "✕" : "–"}
+                    </span>
+                    <span className="flex-1 truncate">{c.name}</span>
+                    <span className="max-w-[45%] truncate font-mono text-[10px] text-muted-foreground">{c.command}</span>
+                  </button>
+                  {openCheck === i && (c.output !== "" || c.command !== "") && (
+                    <pre className="max-h-64 overflow-auto whitespace-pre-wrap bg-muted/30 px-2 py-1.5 font-mono text-[10px]">
+                      {c.command !== "" ? `$ ${c.command}\n` : ""}
+                      {c.output}
+                    </pre>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {run.findings.length > 0 && (
+            <ul className="space-y-1">
+              {run.findings.map((f, i) => (
+                <li key={i} className="flex gap-2">
+                  <Chip tone={f.severity === "blocker" ? "bad" : f.severity === "issue" ? "warn" : "muted"}>{f.severity}</Chip>
+                  <span className="min-w-0 flex-1">
+                    <span className="font-mono text-muted-foreground">
+                      {f.path.split("/").pop()}:{f.startLine}
+                      {f.endLine !== f.startLine ? `–${f.endLine}` : ""}
+                    </span>{" "}
+                    {f.note}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          )}
+          {run.threadId !== null && (
+            <button type="button" className="text-[10px] text-muted-foreground underline-offset-2 hover:underline" onClick={() => setShowWorker((v) => !v)}>
+              {showWorker ? "Hide worker" : "Show worker"}
+            </button>
+          )}
+          {showWorker && run.threadId !== null && (
+            <div className="h-96 overflow-hidden rounded border border-border">
+              <ThreadChat threadId={run.threadId} variant="compact" layout="contained" permissionPolicy="editable" className="h-full" />
+            </div>
+          )}
+        </>
       )}
     </div>
   );
@@ -2888,6 +3161,7 @@ function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; t
   // A code change that isn't on the PR yet keeps the comment in progress, replied or not.
   const and = replied ? " · replied" : "";
   if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: `applied — push to finish${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "ready" && (fix.conflict ?? null) !== null) return { group: "progress", glyph: "⚠", text: `fix conflicts — rebuild${and}`, tone: "warn" };
   if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: `fix proposed — apply & push${and}`, tone: "accent" };
   if (fix !== null && fix.status === "pending") return { group: "progress", glyph: "◐", text: `fix in progress${and}`, tone: "accent" };
   if (e.resolved) return { group: "addressed", glyph: "✓", text: replied ? "resolved · replied" : "resolved", tone: "good" };
