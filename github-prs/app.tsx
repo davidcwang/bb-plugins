@@ -2552,7 +2552,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
       rpc
         .call("discuss_open", { ref: refObj, item })
         .then(({ threadId }) => {
-          setDiscuss({ item, threadId, label });
+          setDiscuss({ item, threadId: threadId ?? "", label });
           if (item.startsWith("f:")) setSelectedFindingState(item.slice(2));
           else setSelectedCommentState(item);
         })
@@ -2596,7 +2596,14 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
     try {
       const raw = window.localStorage.getItem(`ghpr:${key}:discuss`);
       const saved = raw === null ? null : (JSON.parse(raw) as { item: string; label: string });
-      if (saved !== null && typeof saved.item === "string") openDiscuss(saved.item, saved.label ?? saved.item);
+      if (saved !== null && typeof saved.item === "string") {
+        const label = saved.label ?? saved.item;
+        // Coming back to a PR reopens the pane without starting anything new.
+        rpc.call("discuss_open", { ref: refObj, item: saved.item, create: false }).then(
+          ({ threadId }) => setDiscussState({ item: saved.item, threadId: threadId ?? "", label }),
+          () => undefined,
+        );
+      }
     } catch {
       /* ignore a malformed entry */
     }
@@ -3087,7 +3094,12 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                 value={discuss.item}
                 onChange={(e) => {
                   const picked = discussTargets.find((t) => t.item === e.target.value);
-                  if (picked !== undefined && picked.item !== discuss.item) openDiscuss(picked.item, picked.label);
+                  if (picked === undefined || picked.item === discuss.item) return;
+                  // Browsing only switches to an existing discussion; starting one is an explicit click.
+                  const existing = detail?.items[picked.item]?.discussThreadId ?? null;
+                  setDiscuss({ item: picked.item, threadId: existing ?? "", label: picked.label });
+                  if (picked.item.startsWith("f:")) setSelectedFindingState(picked.item.slice(2));
+                  else setSelectedCommentState(picked.item);
                 }}
                 aria-label="Switch comment thread"
                 className="h-7 min-w-0 flex-1 truncate rounded-md border border-border bg-background px-2 font-mono text-xs outline-none focus:border-primary/50"
@@ -3135,13 +3147,24 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                 : "Ask for a reply draft or a code change — results land on the comment card."}
             </div>
           </div>
-          <ThreadChat
-            threadId={discuss.threadId}
-            variant="compact"
-            layout="contained"
-            permissionPolicy="editable"
-            className="min-h-0 flex-1"
-          />
+          {discuss.threadId === "" ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+              <p className="text-sm text-muted-foreground">No discussion for this one yet.</p>
+              <Button disabled={discussBusy !== null} onClick={() => openDiscuss(discuss.item, discuss.label)}>
+                {discussBusy !== null ? <Icon name="Loader" className="size-4 animate-spin" /> : <Icon name="MessagesSquare" className="size-4" />}
+                Start discussion
+              </Button>
+              <p className="text-[11px] text-muted-foreground">Starts a Claude thread that explains it and stays open for follow-ups.</p>
+            </div>
+          ) : (
+            <ThreadChat
+              threadId={discuss.threadId}
+              variant="compact"
+              layout="contained"
+              permissionPolicy="editable"
+              className="min-h-0 flex-1"
+            />
+          )}
         </div>
       )}
     </div>

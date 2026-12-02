@@ -117,8 +117,9 @@ export const rpcContract = defineRpcContract({
     output: itemStateSchema,
   },
   discuss_open: {
-    input: z.object({ ref: prRefSchema, item: z.string() }),
-    output: z.object({ threadId: z.string() }),
+    /** create: false only looks up an existing discussion (null when there is none). */
+    input: z.object({ ref: prRefSchema, item: z.string(), create: z.boolean().default(true) }),
+    output: z.object({ threadId: z.string().nullable() }),
   },
   review_start: {
     input: z.object({ ref: prRefSchema, guidance: z.string().max(4000).default("") }),
@@ -1998,8 +1999,39 @@ export default async function plugin(bb: BbPluginApi) {
         const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
         if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR review.");
         const ref = parseKey(meta.ghprPr);
-        const added = findings.map((f) => ({
-          id: randomUUID().slice(0, 8),
+        // A finding that matches one from an earlier round keeps that finding's id,
+        // so its discussion, draft, and posted comment carry over instead of a
+        // duplicate (and a fresh auto-discussion) appearing.
+        const prior = (await readState(ref)).review?.findings ?? [];
+        const words = (t: string) => new Set(t.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? []);
+        const similar = (a: string, b: string) => {
+          const x = words(a);
+          const y = words(b);
+          if (x.size === 0 || y.size === 0) return 0;
+          let n = 0;
+          for (const w of x) if (y.has(w)) n++;
+          return n / (x.size + y.size - n);
+        };
+        const taken = new Set<string>();
+        const matchPrior = (f: (typeof findings)[number]) => {
+          let best: { id: string; score: number } | null = null;
+          for (const p of prior) {
+            if (taken.has(p.id) || p.path !== f.path) continue;
+            const sim = similar(p.title, f.title);
+            const near = p.line !== null && f.line !== null && Math.abs(p.line - f.line) <= 3;
+            const score = sim >= 0.5 ? sim + (near ? 0.5 : 0) : near && sim >= 0.25 ? sim + 0.5 : 0;
+            if (score > 0 && (best === null || score > best.score)) best = { id: p.id, score };
+          }
+          if (best !== null) taken.add(best.id);
+          return best?.id ?? null;
+        };
+        const matched = new Map<number, string>();
+        findings.forEach((f, i) => {
+          const id = matchPrior(f);
+          if (id !== null) matched.set(i, id);
+        });
+        const added = findings.map((f, i) => ({
+          id: matched.get(i) ?? randomUUID().slice(0, 8),
           path: f.path,
           line: f.line,
           severity: f.severity,
@@ -2015,7 +2047,15 @@ export default async function plugin(bb: BbPluginApi) {
           posted: null,
         }));
         await mutateReview(ref, (r) => {
-          r.findings = [...r.findings, ...added];
+          const fresh = added.filter((f) => !r.findings.some((x) => x.id === f.id));
+          // Matched findings: refresh what the new round says, keep your status, target, and posted comment.
+          r.findings = r.findings.map((x) => {
+            const n = added.find((f) => f.id === x.id);
+            return n === undefined
+              ? x
+              : { ...x, line: n.line, severity: n.severity, priority: n.priority, confidence: n.confidence, scenario: n.scenario, refs: n.refs, title: n.title, body: n.body };
+          });
+          r.findings = [...r.findings, ...fresh];
           r.status = "done";
           r.finishedAt = new Date().toISOString();
           r.error = null;
@@ -2023,16 +2063,21 @@ export default async function plugin(bb: BbPluginApi) {
         // The ready-to-post comment lands as the finding's editable draft.
         for (const [i, f] of added.entries()) {
           await mutateItem(ref, `f:${f.id}`, (it) => {
+            // Keep a draft you already have (possibly edited) for a carried-over finding.
+            if (matched.has(i) && (it.draft ?? "").trim() !== "") return;
             it.draft = findings[i].comment;
             it.draftStatus = "ready";
           });
         }
         const { autoDiscuss } = await settings.get();
         if (autoDiscuss) {
-          const ordered = [...added].sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+          const items = (await readState(ref)).items;
+          const ordered = [...added]
+            .filter((f) => (items[`f:${f.id}`]?.discussThreadId ?? null) === null)
+            .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
           enqueueDiscussions(ref, ordered.map((f) => `f:${f.id}`));
         }
-        return `Reported ${added.length} finding(s) to the PR panel.`;
+        return `Reported ${added.length} finding(s) to the PR panel${matched.size > 0 ? ` (${matched.size} matched findings from an earlier round and kept their discussions)` : ""}.`;
       } catch (cause) {
         return toolError(describe(cause));
       }
@@ -2876,7 +2921,15 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const };
     },
     fix_start: ({ ref, item, guidance }) => startFix(ref, item, guidance),
-    discuss_open: async ({ ref, item }) => ({ threadId: await openDiscussion(ref, item) }),
+    discuss_open: async ({ ref, item, create }) => {
+      if (!create) {
+        const existing = (await readState(ref)).items[item]?.discussThreadId ?? null;
+        if (existing === null) return { threadId: null };
+        const alive = await bb.sdk.threads.get({ threadId: existing }).then(() => true, () => false);
+        return { threadId: alive ? existing : null };
+      }
+      return { threadId: await openDiscussion(ref, item) };
+    },
     review_start: ({ ref, guidance }) => startReview(ref, guidance),
     finding_set: async ({ ref, findingId, status }) =>
       mutateReview(ref, (r) => {
