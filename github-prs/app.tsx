@@ -9,7 +9,6 @@ import type { ComponentProps, PointerEvent as ReactPointerEvent, ReactNode } fro
 import {
   definePluginApp,
   experimental_Diff as Diff,
-  experimental_SourceCode as SourceCode,
   experimental_ProviderModelPicker as ProviderModelPicker,
   experimental_useCodeTheme as useCodeTheme,
   Markdown,
@@ -3066,7 +3065,7 @@ function MermaidDiagram({ source }: { source: string }) {
           Drawing diagram…
         </div>
       ) : (
-        <div className="flex justify-center overflow-x-auto p-3 [&_svg]:h-auto [&_svg]:max-w-full" dangerouslySetInnerHTML={{ __html: svg }} />
+        <DiagramViewport svg={svg} />
       )}
       {svg !== null && error === null && /classDef\s+(focus|added)\b/.test(source) && (
         <div className="flex flex-wrap items-center gap-3 border-t border-border px-3 py-1.5 text-[10px] text-muted-foreground">
@@ -3086,6 +3085,177 @@ function MermaidDiagram({ source }: { source: string }) {
         <pre className="overflow-x-auto whitespace-pre border-t border-border bg-muted/20 p-2 font-mono text-[11px]">{source}</pre>
       )}
     </div>
+  );
+}
+
+/** Natural size of a mermaid SVG from its viewBox. */
+function svgSize(svg: string): { w: number; h: number } {
+  const m = /viewBox="[-\d.]+[ ,]+[-\d.]+[ ,]+([\d.]+)[ ,]+([\d.]+)"/.exec(svg);
+  const w = m === null ? 800 : Number(m[1]);
+  const h = m === null ? 400 : Number(m[2]);
+  return { w: w > 0 ? w : 800, h: h > 0 ? h : 400 };
+}
+
+/**
+ * Pan/zoom viewport for a diagram. Starts fitted to the available width (never
+ * shrinking text below ~70% so wide diagrams stay legible; pan to see the rest).
+ * Drag to pan, ⌘/Ctrl+scroll or pinch to zoom, Expand for a full-screen view.
+ */
+function DiagramViewport({ svg, fill = false }: { svg: string; fill?: boolean }) {
+  const { w, h } = useMemo(() => svgSize(svg), [svg]);
+  const box = useRef<HTMLDivElement | null>(null);
+  const [boxW, setBoxW] = useState(0);
+  const [boxH, setBoxH] = useState(0);
+  const [zoom, setZoom] = useState<number | null>(null); // null = fit
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [expanded, setExpanded] = useState(false);
+  const drag = useRef<{ x: number; y: number; px: number; py: number } | null>(null);
+  useEffect(() => {
+    const el = box.current;
+    if (el === null) return;
+    const ro = new ResizeObserver(() => {
+      setBoxW(el.clientWidth);
+      setBoxH(el.clientHeight);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const maxH = fill ? boxH || window.innerHeight * 0.8 : window.innerHeight * 0.75;
+  const fit = boxW === 0 ? 1 : Math.max(0.7, Math.min(1.6, (boxW - 24) / w, fill ? (maxH - 24) / h : Infinity));
+  const scale = zoom ?? fit;
+  const viewH = fill ? undefined : Math.max(160, Math.min(maxH, h * fit + 24));
+  const setScale = (next: number, cx?: number, cy?: number) => {
+    const clamped = Math.max(0.2, Math.min(6, next));
+    // keep the point under the cursor (or the center) still
+    const ox = cx ?? boxW / 2;
+    const oy = cy ?? (viewH ?? boxH) / 2;
+    setPan((p) => ({ x: ox - ((ox - p.x) * clamped) / scale, y: oy - ((oy - p.y) * clamped) / scale }));
+    setZoom(clamped);
+  };
+  const reset = () => {
+    setZoom(null);
+    setPan({ x: 0, y: 0 });
+  };
+  // Center when fitted and smaller than the box.
+  const contentW = w * scale;
+  const offsetX = zoom === null ? Math.max(12, (boxW - contentW) / 2) : pan.x;
+  const offsetY = zoom === null ? 12 : pan.y;
+  const onWheel = (e: WheelEvent) => {
+    if (!(e.ctrlKey || e.metaKey)) return;
+    e.preventDefault();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    if (zoom === null) setPan({ x: offsetX, y: offsetY });
+    setScale(scale * Math.exp(-e.deltaY * 0.01), e.clientX - r.left, e.clientY - r.top);
+  };
+  // React's wheel listener is passive, so preventDefault (stopping app zoom) needs a native one.
+  const wheelRef = useRef(onWheel);
+  wheelRef.current = onWheel;
+  useEffect(() => {
+    const el = box.current;
+    if (el === null) return;
+    const handler = (e: WheelEvent) => wheelRef.current(e);
+    el.addEventListener("wheel", handler, { passive: false });
+    return () => el.removeEventListener("wheel", handler);
+  }, []);
+  const controls = (
+    <div className="absolute right-2 top-2 z-10 flex items-center gap-0.5 rounded-md border border-border bg-card/95 p-0.5 shadow-sm">
+      <Button variant="ghost" size="sm" className="h-6 px-1.5" aria-label="Zoom out" onClick={() => { if (zoom === null) setPan({ x: offsetX, y: offsetY }); setScale(scale / 1.25); }}>
+        −
+      </Button>
+      <span className="w-10 text-center text-[10px] tabular-nums text-muted-foreground">{Math.round(scale * 100)}%</span>
+      <Button variant="ghost" size="sm" className="h-6 px-1.5" aria-label="Zoom in" onClick={() => { if (zoom === null) setPan({ x: offsetX, y: offsetY }); setScale(scale * 1.25); }}>
+        +
+      </Button>
+      <Button variant="ghost" size="sm" className="h-6 px-1.5 text-[10px]" onClick={reset}>
+        Fit
+      </Button>
+      {!fill && (
+        <Button variant="ghost" size="sm" className="h-6 px-1.5 text-[10px]" onClick={() => setExpanded(true)}>
+          <Icon name="ExternalLink" className="size-3" /> Expand
+        </Button>
+      )}
+    </div>
+  );
+  return (
+    <>
+      <div
+        ref={box}
+        onPointerDown={(e) => {
+          if (e.button !== 0 || (e.target as HTMLElement).closest("button") !== null) return;
+          e.currentTarget.setPointerCapture(e.pointerId);
+          drag.current = { x: e.clientX, y: e.clientY, px: offsetX, py: offsetY };
+        }}
+        onPointerMove={(e) => {
+          const d = drag.current;
+          if (d === null) return;
+          if (zoom === null) setZoom(scale);
+          setPan({ x: d.px + e.clientX - d.x, y: d.py + e.clientY - d.y });
+        }}
+        onPointerUp={() => {
+          drag.current = null;
+        }}
+        onDoubleClick={reset}
+        style={{ height: viewH }}
+        className={cn("relative cursor-grab touch-none select-none overflow-hidden active:cursor-grabbing", fill && "h-full")}
+      >
+        {controls}
+        <div
+          style={{ width: w, height: h, transform: `translate(${offsetX}px, ${offsetY}px) scale(${scale})`, transformOrigin: "0 0" }}
+          className="absolute left-0 top-0 [&_svg]:!h-full [&_svg]:!w-full [&_svg]:!max-w-none"
+          dangerouslySetInnerHTML={{ __html: svg }}
+        />
+        {!fill && (
+          <span className="pointer-events-none absolute bottom-1.5 left-2 text-[10px] text-muted-foreground/80">
+            drag to pan · ⌘/Ctrl+scroll or pinch to zoom · double-click to fit
+          </span>
+        )}
+      </div>
+      {expanded && (
+        <div
+          className="fixed inset-0 z-50 flex flex-col bg-background/95 p-4 backdrop-blur-sm"
+          tabIndex={-1}
+          ref={(el) => el?.focus()}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setExpanded(false);
+          }}
+        >
+          <div className="mb-2 flex items-center gap-2">
+            <span className="flex-1 text-xs text-muted-foreground">Drag to pan · ⌘/Ctrl+scroll or pinch to zoom · Esc to close</span>
+            <Button variant="outline" size="sm" onClick={() => setExpanded(false)}>
+              <Icon name="X" className="size-3.5" /> Close
+            </Button>
+          </div>
+          <div className="min-h-0 flex-1 rounded-lg border border-border bg-card">
+            <DiagramViewport svg={svg} fill />
+          </div>
+        </div>
+      )}
+    </>
+  );
+}
+
+/** Pre-existing code as an all-context hunk: real line numbers, highlighting, no diff coloring. */
+function ContextSnippet({ code, path, startLine }: { code: string; path: string; startLine: number }) {
+  const codeTheme = useCodeTheme();
+  const patch = useMemo(() => {
+    const lines = code.replace(/\r\n/g, "\n").replace(/\n+$/, "").split("\n");
+    const n = lines.length;
+    const s = Math.max(1, startLine);
+    return `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -${s},${n} +${s},${n} @@\n${lines.map((l) => ` ${l}`).join("\n")}\n`;
+  }, [code, path, startLine]);
+  return (
+    <PatchDiff<undefined, undefined>
+      patch={patch}
+      options={{
+        theme: codeTheme.name as never,
+        themeType: codeTheme.mode,
+        diffStyle: "unified",
+        disableFileHeader: true,
+        overflow: "wrap",
+        hunkSeparators: "simple",
+        unsafeCSS: HIDE_SEPARATORS,
+      }}
+    />
   );
 }
 
@@ -3233,6 +3403,13 @@ function WalkthroughView({
               </div>
             )}
           </div>
+          {diagram !== null && (
+            <div className="px-6 pt-5">
+              <RenderBoundary key={`d${at}`} fallback={<pre className="overflow-x-auto font-mono text-[11px]">{diagram}</pre>}>
+                <MermaidDiagram source={diagram} />
+              </RenderBoundary>
+            </div>
+          )}
           <div
             className={cn(
               "grid flex-1 gap-5 px-6 py-5",
@@ -3241,11 +3418,6 @@ function WalkthroughView({
           >
             <div className="min-w-0 space-y-4">
               <Markdown content={current.body} className="text-sm leading-relaxed" />
-              {diagram !== null && (
-                <RenderBoundary key={`d${at}`} fallback={<pre className="overflow-x-auto font-mono text-[11px]">{diagram}</pre>}>
-                  <MermaidDiagram source={diagram} />
-                </RenderBoundary>
-              )}
             </div>
             {sections.length > 0 && (
               <div className="min-w-0 space-y-3">
@@ -3262,7 +3434,7 @@ function WalkthroughView({
                       {sec.kind === "added" ? (
                         <Diff patch={normalizeHunks(sec.code)} path={sec.path} />
                       ) : (
-                        <SourceCode content={sec.code} path={sec.path} />
+                        <ContextSnippet code={sec.code} path={sec.path} startLine={sec.startLine ?? 1} />
                       )}
                     </RenderBoundary>
                   </div>
