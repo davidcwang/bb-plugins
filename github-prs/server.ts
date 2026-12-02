@@ -51,6 +51,7 @@ import {
   type ReviewState,
   type ReviewThread,
   type ReviewWorktree,
+  reviewWorktreeSchema,
   type Walkthrough,
 } from "./shared";
 
@@ -176,6 +177,15 @@ export const rpcContract = defineRpcContract({
     output: itemStateSchema,
   },
   checkout_get: { input: prRefSchema, output: checkoutSchema.nullable() },
+  workspace_get: {
+    input: prRefSchema,
+    output: z.object({ workspace: reviewWorktreeSchema.nullable(), patch: z.string() }),
+  },
+  workspace_push: {
+    input: z.object({ ref: prRefSchema, message: z.string().min(1).max(2000) }),
+    output: z.object({ detail: z.string() }),
+  },
+  workspace_discard: { input: prRefSchema, output: z.object({ ok: z.literal(true) }) },
 });
 
 const LIST_KEY = "prlist";
@@ -203,6 +213,14 @@ function run(cmd: string, args: string[], cwd?: string): Promise<string> {
 }
 const gh = (args: string[]) => run("gh", args);
 const git = (cwd: string, args: string[]) => run("git", ["-C", cwd, ...args]);
+/** `git diff --no-index /dev/null <path>`: exits 1 when there is a diff, so read stdout regardless. */
+function gitDiffNoIndex(cwd: string, path: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile("git", ["-C", cwd, "-c", "core.quotepath=off", "diff", "--no-index", "--", "/dev/null", path], { maxBuffer: 64 * 1024 * 1024, timeout: 60_000 }, (_e, stdout) =>
+      resolve(stdout),
+    );
+  });
+}
 
 // ---- GraphQL shapes ----
 
@@ -463,6 +481,14 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish(CHANGED, { key: prKey(ref), kind: "state" });
     return it;
   }
+  /** Apply fn to every comment's fix on a PR. */
+  async function mutateAllFixes(ref: PrRef, fn: (fix: NonNullable<ItemState["fix"]>) => void): Promise<void> {
+    const state = await readState(ref);
+    for (const it of Object.values(state.items)) if (it.fix !== null && it.fix !== undefined) fn(it.fix);
+    await bb.storage.kv.set(stateKey(ref), state);
+    bb.realtime.publish(CHANGED, { key: prKey(ref), kind: "state" });
+  }
+  const realtimePing = (ref: PrRef) => bb.realtime.publish(CHANGED, { key: prKey(ref), kind: "state" });
   async function mutateReview<T>(ref: PrRef, fn: (review: ReviewState) => T): Promise<T> {
     const state = await readState(ref);
     const review = state.review ?? emptyReview();
@@ -765,14 +791,15 @@ export default async function plugin(bb: BbPluginApi) {
   const detailCache = new Map<string, PrDetail>();
   const DETAIL_TTL_MS = 60_000;
 
-  // ---- review worktrees ----
-  // Workers read PR code from a throwaway detached worktree of the PR head,
-  // refetched before every run — never from the user's working checkout, which
-  // may be on another branch or behind the PR (on a stacked PR the files the
-  // PR does not touch then look nothing like the PR's). The worktree is added
-  // from the matching checkout, so it shares that repo's object store, lives
-  // under the plugin's data directory, and is removed when the PR leaves the
-  // list. The working checkout is still where proposed fixes are applied.
+  // ---- PR workspaces ----
+  // Each PR has ONE workspace: a detached worktree of the PR head that every
+  // review, walkthrough, discussion, and fix reads, that fixes are generated
+  // against and applied into, and that is committed and pushed to the PR
+  // branch from the panel. Never the user's own checkout, which may be on
+  // another branch. It is added from the matching checkout (shared object
+  // store), lives under the plugin's data directory, is moved to the fetched
+  // PR head before runs only while it holds no local changes, and is removed
+  // when the PR leaves the list.
   const worktreesRoot = join(dirname(db.name), "worktrees");
   const worktreeKey = (ref: PrRef) => `worktree:${prKey(ref)}`;
   function worktreeDir(ref: PrRef): string {
@@ -783,14 +810,38 @@ export default async function plugin(bb: BbPluginApi) {
   async function readWorktree(ref: PrRef): Promise<ReviewWorktree | null> {
     const saved = await bb.storage.kv.get<ReviewWorktree>(worktreeKey(ref));
     if (saved === undefined) return null;
-    const headSha = await git(saved.path, ["rev-parse", "HEAD"])
-      .then((s) => s.trim())
-      .catch(() => null);
-    if (headSha === null) {
+    const live = await inspectWorktree(saved.path, saved.headRefName).catch(() => null);
+    if (live === null) {
       await bb.storage.kv.delete(worktreeKey(ref));
       return null;
     }
-    return { ...saved, headSha };
+    return { ...saved, ...live };
+  }
+
+  /** HEAD, upstream, and local changes of a workspace as they are on disk. */
+  async function inspectWorktree(
+    dir: string,
+    head: string,
+  ): Promise<Pick<ReviewWorktree, "headSha" | "upstreamSha" | "changes" | "ahead" | "behind">> {
+    const headSha = (await git(dir, ["rev-parse", "HEAD"])).trim();
+    const upstreamSha = await git(dir, ["rev-parse", `origin/${head}`]).then((s) => s.trim()).catch(() => "");
+    const changes = (await git(dir, ["-c", "core.quotepath=off", "status", "--porcelain"]))
+      .split("\n")
+      .filter((l) => l.trim() !== "");
+    let ahead = 0;
+    let behind = false;
+    if (upstreamSha !== "") {
+      ahead = Number((await git(dir, ["rev-list", "--count", `${upstreamSha}..HEAD`])).trim()) || 0;
+      behind = await git(dir, ["merge-base", "--is-ancestor", upstreamSha, "HEAD"]).then(() => false, () => true);
+    }
+    return { headSha, upstreamSha, changes, ahead, behind };
+  }
+
+  /** Where code is read, patched, and applied for a PR: its workspace, else (no workspace possible) the checkout. */
+  async function codeDirFor(ref: PrRef): Promise<string | null> {
+    const wt = await readWorktree(ref);
+    if (wt !== null) return wt.path;
+    return (await checkoutFor(ref, null))?.path ?? null;
   }
 
   const worktreeRefreshes = new Map<string, Promise<ReviewWorktree | null>>();
@@ -830,20 +881,22 @@ export default async function plugin(bb: BbPluginApi) {
         .then(() => true)
         .catch(() => false);
       if (live) {
-        // Drop anything a worker left behind, then move to the fetched head.
-        await git(dir, ["reset", "--quiet", "--hard", `origin/${head}`]);
-        await git(dir, ["clean", "-fdq"]);
+        // Move to the fetched head — but never over changes the author applied
+        // here and hasn't pushed; those stay until pushed or discarded.
+        const now = await inspectWorktree(dir, head);
+        if (now.changes.length === 0 && now.ahead === 0) {
+          await git(dir, ["reset", "--quiet", "--hard", `origin/${head}`]);
+        }
       } else {
         await rm(dir, { recursive: true, force: true });
         await git(source, ["worktree", "add", "--quiet", "--detach", dir, `origin/${head}`]);
       }
-      const headSha = (await git(dir, ["rev-parse", "HEAD"])).trim();
       const worktree: ReviewWorktree = {
         path: dir,
         headRefName: head,
         baseRefName: base,
-        headSha,
         refreshedAt: new Date().toISOString(),
+        ...(await inspectWorktree(dir, head)),
       };
       await bb.storage.kv.set(worktreeKey(ref), worktree);
       return worktree;
@@ -1110,15 +1163,21 @@ export default async function plugin(bb: BbPluginApi) {
     const s = detail.summary;
     const where: string[] = [];
     if (worktree !== null) {
+      const local = worktree.changes.length > 0 || worktree.ahead > 0;
       where.push(
-        `The PR head (${worktree.headRefName} at ${worktree.headSha.slice(0, 12)}, fetched from GitHub at ${worktree.refreshedAt}) is checked out READ-ONLY at ${JSON.stringify(worktree.path)}. Read the PR's code there: it is exactly what is on GitHub now, including the files the PR does not touch. The base branch is \`origin/${worktree.baseRefName}\` in that worktree, so \`git -C ${worktree.path} diff origin/${worktree.baseRefName}...HEAD\` is the PR's diff. Never edit files or run git write commands in it.`,
+        `The PR WORKSPACE is ${JSON.stringify(worktree.path)}: the PR head (${worktree.headRefName} at ${worktree.headSha.slice(0, 12)}, fetched ${worktree.refreshedAt}). It is the ONE copy of this PR's code that every review, discussion, and fix in the PR panel shares — read code there, generate patches against it, and run builds or tests there. Never copy the repo or create another clone, worktree, or scratch copy of it, and never read PR code from anywhere else. The base branch is \`origin/${worktree.baseRefName}\`, so \`git -C ${worktree.path} diff origin/${worktree.baseRefName}...HEAD\` is the PR's pushed diff.` +
+          (local
+            ? ` It also holds ${worktree.changes.length} changed path(s)${worktree.ahead > 0 ? ` and ${worktree.ahead} local commit(s)` : ""} the author applied from the panel and hasn't pushed yet (\`git -C ${worktree.path} status\`, \`git -C ${worktree.path} diff HEAD\`) — treat them as part of the current code.`
+            : "") +
+          (worktree.behind ? ` NOTE: the PR head on GitHub has moved past what these local changes sit on (origin/${worktree.headRefName} is ${worktree.upstreamSha.slice(0, 12)}); mention it if it matters.` : "") +
+          ` Don't edit files or run git write commands in it unless the author explicitly asks you to in a discussion; patches go through ghpr_publish_fix and the author applies them.`,
       );
     }
     if (detail.checkout !== null) {
       const c = detail.checkout;
-      if (purpose === "fix") {
+      if (purpose === "fix" && worktree === null) {
         where.push(
-          `The author's working checkout is at ${JSON.stringify(c.path)} (on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). Proposed patches are applied there, so generate them against its files as they are on disk.`,
+          `The author's working checkout is at ${JSON.stringify(c.path)} (on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). No PR workspace could be set up, so proposed patches are applied there; generate them against its files as they are on disk.`,
         );
       } else if (worktree === null) {
         where.push(
@@ -1173,16 +1232,18 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const worktree = await ensureWorktree(ref, detail.summary);
     const key = prKey(ref);
-    const branchWarning = detail.checkout.onPrBranch
-      ? null
-      : `NOTE: the working checkout is on branch ${detail.checkout.branch ?? "?"}, not the PR branch ${detail.summary.headRefName}. Still generate the patch against the files as they are on disk there; mention the branch mismatch in the summary.`;
+    const codeDir = worktree?.path ?? detail.checkout.path;
+    const branchWarning =
+      worktree !== null || detail.checkout.onPrBranch
+        ? null
+        : `NOTE: the working checkout is on branch ${detail.checkout.branch ?? "?"}, not the PR branch ${detail.summary.headRefName}. Still generate the patch against the files as they are on disk there; mention the branch mismatch in the summary.`;
     const prompt = [
       `You are proposing the code change that addresses one review comment on GitHub PR ${key}.`,
       prContextText(detail, worktree, "fix"),
       threadContextText(detail, item),
       guidance.trim() === "" ? null : `Guidance from the author: ${guidance.trim()}`,
       branchWarning,
-      `Work READ-ONLY: never edit, create, or delete files, and never run git write commands. Read the code at ${JSON.stringify(detail.checkout.path)}, decide the minimal change that addresses the comment, and produce one unified diff against the files as they are on disk (standard \`diff --git a/... b/...\` format, paths relative to the repo root). Verify it applies by writing it to a file under $TMPDIR and running \`git -C ${detail.checkout.path} apply --check <file>\` — that command does not modify anything. Then publish it with the ghpr_publish_fix tool, including "notes": one inline note per meaningful change — { path, startLine, endLine, note } with line numbers on the NEW (patched) side of that file's hunk, saying in one or two sentences what that change does and why, like a code-review comment on those lines — (item ${JSON.stringify(item)}): a two-to-four-sentence summary of what the change does and why, plus the patch. Reply here with one line and stop. The author previews the patch in the PR panel and applies it from there.`,
+      `Work READ-ONLY: never edit, create, or delete files, and never run git write commands. Read the code at ${JSON.stringify(codeDir)}, decide the minimal change that addresses the comment, and produce one unified diff against the files as they are on disk there (standard \`diff --git a/... b/...\` format with a diff --git line per file, paths relative to the repo root). Verify it applies by writing it to a file under $TMPDIR and running \`git -C ${codeDir} apply --check <file>\` — that command does not modify anything. Don't copy the repo anywhere to test the patch; the author applies it to the workspace from the panel, and tests can run there afterwards. Then publish it with the ghpr_publish_fix tool, including "notes": one inline note per meaningful change — { path, startLine, endLine, note } with line numbers on the NEW (patched) side of that file's hunk, saying in one or two sentences what that change does and why, like a code-review comment on those lines — (item ${JSON.stringify(item)}): a two-to-four-sentence summary of what the change does and why, plus the patch. Reply here with one line and stop. The author previews the patch in the PR panel and applies it from there.`,
     ]
       .filter((x): x is string => x !== null)
       .join("\n\n");
@@ -1192,7 +1253,7 @@ export default async function plugin(bb: BbPluginApi) {
       ghprItem: item,
     });
     return mutateItem(ref, item, (it) => {
-      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null };
+      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null };
     });
   }
 
@@ -1223,7 +1284,7 @@ export default async function plugin(bb: BbPluginApi) {
         : `Open by explaining the comment: what the reviewer is asking for, the relevant code (read it at the PR head named above), whether the comment is right, and the realistic options with their trade-offs. Keep the opening under ~300 words, specific, with file:line references.`,
       isFinding
         ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_update_finding (item ${JSON.stringify(item)}, "comment") — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). When the discussion changes where the comment belongs, also pass "target" { path, startLine, endLine } (head-side lines in the PR diff); when it changes how serious the finding is or what it is about, update priority, severity, title, explanation, or refs too. Changes land on the finding card, where the reviewer edits and posts it (or updates the already-posted comment); never post to GitHub yourself, and never edit files.`
-        : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), verified with \`git apply --check\` against the author's working checkout first, with "notes" — one inline note per meaningful change on the new side of the patch saying what it does and why; publishing replaces the card's current proposed fix. Only edit files in the author's working checkout directly when the author explicitly asks you to in this conversation.`,
+        : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), generated against and verified with \`git apply --check\` in the PR workspace named above (a diff --git line per file), with "notes" — one inline note per meaningful change on the new side of the patch saying what it does and why; publishing replaces the card's current proposed fix. Never copy the repo elsewhere to try things. Only edit files directly — and then only in the PR workspace — when the author explicitly asks you to in this conversation.`,
     ].join("\n\n");
     const threadId = await spawnWorker(`Discuss: ${key} ${isFinding ? "finding" : item.startsWith("ic:") ? "comment" : "thread"}`, prompt, {
       ghprKind: "discuss",
@@ -1751,15 +1812,15 @@ export default async function plugin(bb: BbPluginApi) {
         if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR comment.");
         const ref = parseKey(meta.ghprPr);
         const itemId = typeof meta.ghprItem === "string" ? meta.ghprItem : item;
-        // Validate against the checkout before accepting, so Apply never surprises.
-        const checkout = await checkoutFor(ref, null);
-        if (checkout !== null) {
+        // Validate against the PR workspace before accepting, so Apply never surprises.
+        const codeDir = await codeDirFor(ref);
+        if (codeDir !== null) {
           const file = join(tmpdir(), `ghpr-${randomUUID()}.patch`);
           await writeFile(file, patch.endsWith("\n") ? patch : `${patch}\n`, "utf8");
           try {
-            await git(checkout.path, ["apply", "--check", "--whitespace=nowarn", file]);
+            await git(codeDir, ["apply", "--check", "--whitespace=nowarn", file]);
           } catch (cause) {
-            return toolError(`The patch does not apply cleanly to ${checkout.path}: ${describe(cause)}. Regenerate it against the files as they are on disk.`);
+            return toolError(`The patch does not apply cleanly to the PR workspace ${codeDir}: ${describe(cause)}. Regenerate it against the files as they are on disk there.`);
           } finally {
             await unlink(file).catch(() => undefined);
           }
@@ -1773,6 +1834,7 @@ export default async function plugin(bb: BbPluginApi) {
             error: null,
             threadId,
             appliedAt: null,
+            pushedAt: null,
           };
         });
         return "Proposed fix published to the PR panel.";
@@ -2137,7 +2199,7 @@ export default async function plugin(bb: BbPluginApi) {
         tools: ["ghpr_publish_draft", "ghpr_publish_fix", "ghpr_update_finding"],
         skills: [],
         instructions:
-          "You are a persistent discussion about one PR review comment, shown in a pane beside the comment. Explain and discuss; stay on this comment. Publish reply drafts with ghpr_publish_draft and proposed patches with ghpr_publish_fix (item id from your first prompt) — the author edits and posts from the PR panel; never post to GitHub yourself. Edit files in the checkout only when the author explicitly asks you to here.",
+          "You are a persistent discussion about one PR review comment, shown in a pane beside the comment. Explain and discuss; stay on this comment. Publish reply drafts with ghpr_publish_draft and proposed patches with ghpr_publish_fix (item id from your first prompt) — the author edits and posts from the PR panel; never post to GitHub yourself. All code lives in the PR workspace named in your first prompt; never copy it elsewhere. Edit files there only when the author explicitly asks you to here.",
       };
     }
     return { tools: [], skills: [] };
@@ -2264,25 +2326,95 @@ export default async function plugin(bb: BbPluginApi) {
     if (fix === undefined || fix === null || fix.status !== "ready") {
       throw new Error("No ready patch on this comment.");
     }
-    const checkout = await checkoutFor(ref, null);
-    if (checkout === null) throw new Error(`No local checkout for ${ref.owner}/${ref.repo}.`);
+    const detail = await getDetail(ref);
+    const worktree = await ensureWorktree(ref, detail.summary);
+    const dir = worktree?.path ?? (await checkoutFor(ref, null))?.path ?? null;
+    if (dir === null) throw new Error(`No local checkout for ${ref.owner}/${ref.repo}.`);
     const file = join(tmpdir(), `ghpr-${randomUUID()}.patch`);
     await writeFile(file, fix.patch.endsWith("\n") ? fix.patch : `${fix.patch}\n`, "utf8");
     try {
-      await git(checkout.path, ["apply", "--3way", "--whitespace=nowarn", file]);
+      await git(dir, ["apply", "--3way", "--whitespace=nowarn", file]);
     } catch (cause) {
       return { applied: false, detail: describe(cause) };
     } finally {
       await unlink(file).catch(() => undefined);
     }
-    const status = (await git(checkout.path, ["status", "--short"]).catch(() => "")).trim();
+    const status = (await git(dir, ["status", "--short"]).catch(() => "")).trim();
+    if (worktree !== null) await bb.storage.kv.set(worktreeKey(ref), { ...worktree, ...(await inspectWorktree(dir, worktree.headRefName)) });
     await mutateItem(ref, item, (it) => {
       if (it.fix !== null) {
         it.fix.status = "applied";
         it.fix.appliedAt = new Date().toISOString();
       }
     });
-    return { applied: true, detail: `Applied to ${checkout.path} (branch ${checkout.branch ?? "?"}).\n${status}` };
+    realtimePing(ref);
+    return {
+      applied: true,
+      detail: `${worktree !== null ? "Applied to the PR workspace" : "Applied to your checkout"} ${dir}.\n${status}`,
+    };
+  }
+
+  /** The workspace's local changes as one patch (tracked edits plus new files). */
+  async function workspacePatch(dir: string): Promise<string> {
+    const tracked = await git(dir, ["-c", "core.quotepath=off", "diff", "HEAD"]).catch(() => "");
+    const untracked = (await git(dir, ["-c", "core.quotepath=off", "ls-files", "--others", "--exclude-standard"]).catch(() => ""))
+      .split("\n")
+      .filter((l) => l.trim() !== "");
+    const parts = [tracked];
+    for (const path of untracked) {
+      // --no-index exits 1 when the files differ; the diff is on stdout either way.
+      parts.push(await gitDiffNoIndex(dir, path));
+    }
+    return parts.filter((p) => p.trim() !== "").join("\n");
+  }
+
+  async function workspaceGet(ref: PrRef): Promise<{ workspace: ReviewWorktree | null; patch: string }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) return { workspace: null, patch: "" };
+    return { workspace: wt, patch: wt.changes.length > 0 ? await workspacePatch(wt.path) : "" };
+  }
+
+  async function workspacePush(ref: PrRef, message: string): Promise<{ detail: string }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    if (wt.changes.length > 0) {
+      await git(wt.path, ["add", "-A"]);
+      await git(wt.path, ["commit", "--quiet", "-m", message]);
+    }
+    const after = await inspectWorktree(wt.path, wt.headRefName);
+    if (after.ahead === 0) throw new Error("Nothing to push.");
+    if (after.behind) {
+      throw new Error(
+        `The PR branch moved on GitHub (now ${after.upstreamSha.slice(0, 12)}) since these changes were made; the push would be rejected. Discard and re-apply, or rebase in ${wt.path} yourself.`,
+      );
+    }
+    // Plain fast-forward push of the detached HEAD to the PR branch; never forced.
+    await git(wt.path, ["push", "--quiet", "origin", `HEAD:refs/heads/${wt.headRefName}`]);
+    await git(wt.path, ["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${wt.headRefName}:refs/remotes/origin/${wt.headRefName}`]);
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)), refreshedAt: new Date().toISOString() });
+    await mutateAllFixes(ref, (f) => {
+      if (f.status === "applied") f.pushedAt = new Date().toISOString();
+    });
+    startDetailSync(ref);
+    realtimePing(ref);
+    return { detail: `Pushed ${after.ahead} commit(s) to ${wt.headRefName}.` };
+  }
+
+  async function workspaceDiscard(ref: PrRef): Promise<{ ok: true }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    await git(wt.path, ["reset", "--quiet", "--hard", wt.upstreamSha !== "" ? wt.upstreamSha : "HEAD"]);
+    await git(wt.path, ["clean", "-fdq"]);
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)) });
+    // Fixes that were applied but never pushed are proposals again.
+    await mutateAllFixes(ref, (f) => {
+      if (f.status === "applied" && (f.pushedAt ?? null) === null) {
+        f.status = "ready";
+        f.appliedAt = null;
+      }
+    });
+    realtimePing(ref);
+    return { ok: true };
   }
 
   // ---- RPC ----
@@ -2363,6 +2495,9 @@ export default async function plugin(bb: BbPluginApi) {
       return { ok: true as const };
     },
     fix_apply: ({ ref, item }) => applyFix(ref, item),
+    workspace_get: (ref) => workspaceGet(ref),
+    workspace_push: ({ ref, message }) => workspacePush(ref, message),
+    workspace_discard: (ref) => workspaceDiscard(ref),
     fix_discard: ({ ref, item }) => mutateItem(ref, item, (it) => void (it.fix = null)),
     checkout_get: (ref) => checkoutFor(ref, null),
   });

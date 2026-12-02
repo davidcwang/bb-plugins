@@ -141,7 +141,10 @@ export const fixSchema = z.object({
   notes: z.array(fixNoteSchema).default([]),
   error: z.string().nullable(),
   threadId: z.string().nullable(),
+  /** When it was applied to the PR workspace (or, without one, the checkout). */
   appliedAt: z.string().nullable(),
+  /** When the workspace holding it was pushed to the PR branch. */
+  pushedAt: z.string().nullable().default(null),
 });
 export type Fix = z.infer<typeof fixSchema>;
 
@@ -368,6 +371,14 @@ export const reviewWorktreeSchema = z.object({
   baseRefName: z.string(),
   headSha: z.string(),
   refreshedAt: z.string(),
+  /** origin/<head> as last fetched. */
+  upstreamSha: z.string().default(""),
+  /** `git status --porcelain` lines: changes applied here and not yet pushed. */
+  changes: z.array(z.string()).default([]),
+  /** Local commits not on origin/<head> (a push that failed, say). */
+  ahead: z.number().default(0),
+  /** The PR head moved on GitHub past what the local changes sit on. */
+  behind: z.boolean().default(false),
 });
 export type ReviewWorktree = z.infer<typeof reviewWorktreeSchema>;
 

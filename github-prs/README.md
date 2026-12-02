@@ -14,23 +14,24 @@ sidebar page ("Pull Requests").
 - **Replies** — "Draft reply" spawns a hidden worker thread that reads the
   PR and the local checkout and publishes a draft; you edit it in place and
   Post (or Post & resolve). Reactions (👍 🎉 …) toggle on any comment.
-- **Proposed fixes** — "Propose fix" spawns a read-only worker that
-  produces a unified patch (validated with `git apply --check` before it is
-  accepted); the panel previews it per file and "Apply locally" runs
-  `git apply --3way` in your checkout so you can inspect the change with
-  your normal git tooling.
+- **Proposed fixes** — "Propose fix" (or a discussion) produces a unified
+  patch with inline notes, validated with `git apply --check` against the PR
+  workspace before it is accepted; "Apply to workspace" applies it there.
 
 GitHub access uses the `gh` CLI's login (read via GraphQL/REST, writes via
 REST + `resolveReviewThread`). Local checkouts are matched by origin URL
 under the configured repos directory (default `~/repos`).
 
-Worker threads (review rounds, walkthroughs, finding locators, discussions,
-reply drafts) read code from a throwaway detached worktree of the PR head,
-not from your checkout. The worktree is added from your matching checkout
-(so it shares the object store) under the plugin's data directory, fetched
-and reset to the PR head before every run, and removed when the PR leaves
-the list. Your checkout is never switched or pulled; it is only where
-"Propose fix" patches are generated against and "Apply locally" lands.
+Each PR has one **PR workspace**: a detached worktree of the PR head under
+the plugin's data directory, added from your matching checkout (so it shares
+the object store). Every review round, walkthrough, discussion, and fix reads
+that copy, fixes are generated against it and applied into it, and workers are
+told never to copy the repo anywhere else, so everything refers to the same
+code. Before each run it is moved to the fetched PR head, but only while it
+has no local changes. The bar at the top of a PR shows applied, unpushed
+changes, with "Commit & push" (a normal push to the PR branch, never forced)
+and "Discard". It is removed when the PR leaves the list. Your own checkout is
+never switched, pulled, or written to.
 
 CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`.
 

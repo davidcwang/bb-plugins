@@ -37,6 +37,7 @@ import {
   type IssueComment,
   type ItemState,
   type PrDetail,
+  type ReviewWorktree,
   type PrFile,
   type PrRef,
   type PrSummary,
@@ -673,7 +674,9 @@ function FixFiles({ patch, notes, storageKey }: { patch: string; notes: FixNote[
   const fileNotes = notes.filter((n) => n.path === active.path);
   const withHeader = active.patch.startsWith("diff --git")
     ? active.patch
-    : `diff --git a/${active.path} b/${active.path}\n--- a/${active.path}\n+++ b/${active.path}\n${active.patch}`;
+    : active.patch.startsWith("--- ")
+      ? `diff --git a/${active.path} b/${active.path}\n${active.patch}`
+      : `diff --git a/${active.path} b/${active.path}\n--- a/${active.path}\n+++ b/${active.path}\n${active.patch}`;
   return (
     <div className="flex overflow-hidden rounded-md border border-border">
       <div className="w-60 shrink-0 space-y-0.5 overflow-y-auto border-r border-border bg-card py-1.5">
@@ -806,7 +809,7 @@ function FixPanel({
       {ready && (
         <Button size="sm" disabled={busy !== null} onClick={apply}>
           {busy === "apply" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
-          Apply locally
+          Apply to workspace
         </Button>
       )}
       {fix.status !== "pending" && (
@@ -840,7 +843,7 @@ function FixPanel({
       <div className="flex flex-wrap items-center gap-2 text-xs">
         {fix.status === "pending" && <Spinner label="Generating a fix — reading the code and checking the patch applies…" />}
         {fix.status === "ready" && <Chip tone="accent">ready to apply</Chip>}
-        {fix.status === "applied" && <Chip tone="good">applied {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
+        {fix.status === "applied" && <Chip tone="good">{(fix.pushedAt ?? null) !== null ? "pushed" : "applied"} {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
         {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
       </div>
       {fix.error !== null && <p className="text-xs text-destructive">{fix.error}</p>}
@@ -997,7 +1000,7 @@ function ItemWorkbench({
     <div className="flex items-center gap-2">
       <Button size="sm" disabled={busy !== null} onClick={() => act("apply", () => rpc.call("fix_apply", { ref: refObj, item }))}>
         {busy === "apply" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
-        Apply locally
+        Apply to workspace
       </Button>
       <Button
         variant="outline"
@@ -1123,7 +1126,7 @@ function ItemWorkbench({
             </button>
             {fix.status === "pending" && <Spinner label="working…" />}
             {fix.status === "ready" && !fixOpen && <Chip tone="accent">ready</Chip>}
-            {fix.status === "applied" && <Chip tone="good">applied {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
+            {fix.status === "applied" && <Chip tone="good">{(fix.pushedAt ?? null) !== null ? "pushed" : "applied"} {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
             {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
             <div className="flex-1" />
             {onDiscuss !== undefined && fix.status !== "pending" && (
@@ -1969,6 +1972,132 @@ function FindingCard({
 /** Last detail per PR for this window, so re-opening renders instantly. */
 const detailMemo = new Map<string, PrDetail>();
 
+/**
+ * The PR workspace: the one copy of the PR's code every review, discussion, and
+ * fix shares. Fixes are applied here; this bar shows what's applied and pushes
+ * it to the PR branch (or throws it away).
+ */
+function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj: PrRef; hasCheckout: boolean; onError: (m: string) => void }) {
+  const [data, setData] = useState<{ workspace: ReviewWorktree | null; patch: string } | null>(null);
+  const [open, setOpen] = useState(false);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState<"push" | "discard" | null>(null);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [done, setDone] = useState<string | null>(null);
+  const key = prKey(refObj);
+  const load = useCallback(() => {
+    rpc.call("workspace_get", refObj).then(setData, () => undefined);
+  }, [rpc, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => load(), [load]);
+  useRealtime(CHANGED, (payload: unknown) => {
+    if ((payload as { key?: string })?.key === key) load();
+  });
+  const ws = data?.workspace ?? null;
+  if (ws === null) {
+    return hasCheckout ? (
+      <p className="mt-1 text-[11px] text-muted-foreground">PR workspace: set up on the first review, discussion, or fix.</p>
+    ) : (
+      <p className="mt-1 text-[11px] text-muted-foreground">No local clone of this repo under the repos directory, so there's no PR workspace.</p>
+    );
+  }
+  const files = ws.changes.length;
+  const pending = files > 0 || ws.ahead > 0;
+  const act = (label: "push" | "discard", work: () => Promise<unknown>) => {
+    setBusy(label);
+    work()
+      .then(() => load())
+      .catch((c) => onError(describe(c)))
+      .finally(() => setBusy(null));
+  };
+  return (
+    <div className={cn("mt-2 rounded-md border px-3 py-2 text-[11px]", pending ? "border-primary/40 bg-primary/5" : "border-border")}>
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+        <Icon name="Folder" className="size-3.5 text-muted-foreground" />
+        <span className="font-medium">PR workspace</span>
+        <span className="font-mono text-muted-foreground">
+          {ws.headRefName} @ {ws.headSha.slice(0, 10)}
+        </span>
+        <span className="min-w-0 truncate font-mono text-muted-foreground/70">{ws.path}</span>
+        <div className="flex-1" />
+        {pending ? (
+          <>
+            <Chip tone="accent">
+              {files > 0 ? `${files} file${files === 1 ? "" : "s"} changed` : ""}
+              {files > 0 && ws.ahead > 0 ? " · " : ""}
+              {ws.ahead > 0 ? `${ws.ahead} commit${ws.ahead === 1 ? "" : "s"} unpushed` : files > 0 ? ", not pushed" : ""}
+            </Chip>
+            <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={() => setOpen((v) => !v)}>
+              {open ? "Hide changes" : "Review & push"}
+            </Button>
+          </>
+        ) : (
+          <span className="text-muted-foreground">in sync with the PR — every discussion and fix reads this copy</span>
+        )}
+      </div>
+      {ws.behind && (
+        <p className="mt-1 text-yellow-600 dark:text-yellow-400">
+          The PR branch moved on GitHub ({ws.upstreamSha.slice(0, 10)}) after these changes were made. Pushing would be rejected — discard and re-apply the fixes on the new head.
+        </p>
+      )}
+      {done !== null && <p className="mt-1 text-green-600 dark:text-green-400">{done}</p>}
+      {open && pending && (
+        <div className="mt-2 space-y-2">
+          {data !== null && data.patch.trim() !== "" && <FixFiles patch={data.patch} notes={[]} storageKey={`ghpr:${key}:workspace`} />}
+          <div className="flex flex-wrap items-center gap-2">
+            {files > 0 && (
+              <Input
+                value={message}
+                onChange={(e) => setMessage(e.target.value)}
+                placeholder="Commit message"
+                className="h-7 min-w-64 flex-1 text-xs"
+              />
+            )}
+            <Button
+              size="sm"
+              disabled={busy !== null || ws.behind || (files > 0 && message.trim() === "")}
+              onClick={() =>
+                act("push", () =>
+                  rpc.call("workspace_push", { ref: refObj, message: message.trim() || "Address review comments" }).then((r) => {
+                    setDone(r.detail);
+                    setMessage("");
+                    setOpen(false);
+                  }),
+                )
+              }
+            >
+              {busy === "push" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
+              {files > 0 ? `Commit & push to ${ws.headRefName}` : `Push to ${ws.headRefName}`}
+            </Button>
+            {confirmDiscard ? (
+              <>
+                <span className="text-destructive">Throw away {files > 0 ? "these changes" : "the unpushed commits"}?</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  disabled={busy !== null}
+                  onClick={() => act("discard", () => rpc.call("workspace_discard", refObj).then(() => setConfirmDiscard(false)))}
+                >
+                  Yes, discard
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setConfirmDiscard(false)}>
+                  Cancel
+                </Button>
+              </>
+            ) : (
+              <Button variant="ghost" size="sm" disabled={busy !== null} onClick={() => setConfirmDiscard(true)}>
+                Discard
+              </Button>
+            )}
+          </div>
+          <p className="text-muted-foreground">
+            Pushes a normal (never forced) commit to the PR branch. Your own checkout isn't touched — pull the branch there if you want it locally.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -2268,23 +2397,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             })}
           </div>
         )}
-        {detail.checkout !== null && (
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Local checkout: <span className="font-mono">{detail.checkout.path}</span> on{" "}
-            <span className={cn("font-mono", !detail.checkout.onPrBranch && "text-yellow-600 dark:text-yellow-400")}>
-              {detail.checkout.branch ?? "?"}
-            </span>
-            {!detail.checkout.onPrBranch && " (not the PR branch — applied fixes land on this branch)"}
-            {detail.checkout.dirty && " · dirty working tree"}
-          </p>
-        )}
-        {detail.worktree !== null && (
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Review worktree: <span className="font-mono">{detail.worktree.path}</span> at{" "}
-            <span className="font-mono">{detail.worktree.headSha.slice(0, 12)}</span> (PR head, refetched before every
-            run)
-          </p>
-        )}
+        <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} />
       </div>
       {error !== null && (
         <p role="alert" className="rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive">
