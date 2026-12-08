@@ -2835,12 +2835,29 @@ export default async function plugin(bb: BbPluginApi) {
     return out;
   }
 
+  /**
+   * The last "Apply accepted fixes" run, or null once it's history: every fix
+   * it applied is pushed (or no longer applied), so the panel stops showing it.
+   */
+  async function currentIntegration(ref: PrRef): Promise<Integration | null> {
+    const run = (await bb.storage.kv.get<Integration>(integrationKey(ref))) ?? null;
+    if (run === null || run.status === "running") return run;
+    const state = await readState(ref);
+    const live = run.items.some((i) => {
+      const fix = state.items[i]?.fix;
+      return fix !== null && fix !== undefined && fix.status === "applied" && (fix.pushedAt ?? null) === null;
+    });
+    if (live || (run.status === "failed" && run.items.length > 0 && run.results.length === 0)) return run;
+    await bb.storage.kv.delete(integrationKey(ref));
+    return null;
+  }
+
   async function workspaceGet(ref: PrRef) {
     const wt = await readWorktree(ref);
     const validation = await readValidation(ref);
     void recheckFixes(ref).catch(() => undefined);
     const accepted = await acceptedFixes(ref);
-    const integration = (await bb.storage.kv.get<Integration>(integrationKey(ref))) ?? null;
+    const integration = await currentIntegration(ref);
     const commitMessage = (await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref))) ?? null;
     const workspaceError = worktreeErrors.get(prKey(ref)) ?? null;
     if (wt === null)
