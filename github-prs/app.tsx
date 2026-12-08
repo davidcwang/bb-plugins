@@ -2070,7 +2070,7 @@ function WorkspaceBar({
       build: "pass" | "fail" | "skipped" | null;
       error: string | null;
     } | null;
-    strays: Array<{ path: string; changes: number; ahead: number }>;
+    strays: Array<{ path: string; changes: number; ahead: number; inWorkspace: boolean }>;
   };
   const [data, setData] = useState<Data | null>(null);
   const key = prKey(refObj);
@@ -2118,6 +2118,7 @@ function WorkspaceBar({
   const integrating = integration?.status === "running";
   const merge = data?.merge ?? null;
   const strays = data?.strays ?? [];
+  const missing = strays.filter((x) => !x.inWorkspace);
   const pending = files > 0 || ws.ahead > 0 || accepted.length > 0 || integrating || ws.merging;
   const validation = data?.validation ?? { review: null, tests: null };
   const fresh = (r: ValidationRun | null) => r !== null && r.status === "done" && r.fingerprint === data?.fingerprint;
@@ -2165,7 +2166,7 @@ function WorkspaceBar({
           <span className="text-muted-foreground">in sync with the PR — every discussion and fix reads this copy</span>
         )}
         {ws.baseBehind > 0 && !ws.merging && <Chip tone="warn">{ws.baseBehind} behind {ws.baseRefName}</Chip>}
-        {strays.length > 0 && <Chip tone="warn">changes in {strays.length} other checkout{strays.length === 1 ? "" : "s"}</Chip>}
+        {missing.length > 0 && <Chip tone="warn">changes in {missing.length} other checkout{missing.length === 1 ? "" : "s"}</Chip>}
         {compact && onOpen !== undefined && (
           <Button variant={pending ? "default" : "outline"} size="sm" className="h-6 text-[11px]" onClick={onOpen}>
             {pending ? "Stage, validate & push" : "Open workspace"} <Icon name="ChevronRight" className="size-3" />
@@ -2197,10 +2198,19 @@ function WorkspaceBar({
         </div>
       )}
       {strays.length > 0 && (
-        <div className="mt-1 space-y-1 rounded-md border border-yellow-500/50 bg-yellow-500/10 px-2 py-1.5">
-          <p className="text-yellow-700 dark:text-yellow-300">
-            Other checkouts on <span className="font-mono">{ws.headRefName}</span> hold changes this PR doesn't have. They aren't part of the workspace, so they won't be
-            pushed from here. Import them (the checkout is left as is), or push or discard them there.
+        <div className={cn("mt-1 space-y-1 rounded-md border px-2 py-1.5", missing.length > 0 ? "border-yellow-500/50 bg-yellow-500/10" : "border-border")}>
+          <p className={missing.length > 0 ? "text-yellow-700 dark:text-yellow-300" : "text-muted-foreground"}>
+            {missing.length > 0 ? (
+              <>
+                Other checkouts on <span className="font-mono">{ws.headRefName}</span> hold changes this PR doesn't have. They aren't in the workspace, so they won't be pushed
+                from here. Import them (the checkout is left as is), or push or discard them there.
+              </>
+            ) : (
+              <>
+                Other checkouts on <span className="font-mono">{ws.headRefName}</span> still hold copies of changes that are already in the workspace. Discard them there once
+                the workspace is pushed.
+              </>
+            )}
           </p>
           {strays.map((x) => (
             <div key={x.path} className="flex items-center gap-2">
@@ -2212,9 +2222,13 @@ function WorkspaceBar({
                 {x.changes > 0 && x.ahead > 0 ? " · " : ""}
                 {x.ahead > 0 ? `${x.ahead} unpushed commit${x.ahead === 1 ? "" : "s"}` : ""}
               </span>
-              <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null || ws.merging} onClick={() => act("import", () => rpc.call("workspace_import", { ref: refObj, path: x.path }).then((r) => setDone(r.detail)))}>
-                Import into workspace
-              </Button>
+              {x.inWorkspace ? (
+                <Chip tone="good">✓ already in the workspace</Chip>
+              ) : (
+                <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null || ws.merging} onClick={() => act("import", () => rpc.call("workspace_import", { ref: refObj, path: x.path }).then((r) => setDone(r.detail)))}>
+                  Import into workspace
+                </Button>
+              )}
             </div>
           ))}
         </div>

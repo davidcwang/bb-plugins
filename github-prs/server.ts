@@ -223,7 +223,7 @@ export const rpcContract = defineRpcContract({
         })
         .nullable(),
       /** Other checkouts on the PR branch with changes the PR doesn't have. */
-      strays: z.array(z.object({ path: z.string(), changes: z.number(), ahead: z.number() })),
+      strays: z.array(z.object({ path: z.string(), changes: z.number(), ahead: z.number(), inWorkspace: z.boolean() })),
     }),
   },
   workspace_stage: {
@@ -3387,35 +3387,67 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   /**
-   * Other checkouts of this repo on the PR branch that hold changes not on
-   * origin/<head>: work for this PR that the panel doesn't know about, which
-   * is easy to forget (and to reply to as if it were pushed).
+   * The changes a checkout of the PR branch holds that the PR doesn't: from
+   * where its history meets origin/<head> to its working tree (unpushed commits
+   * plus uncommitted edits to tracked files). Diffing against origin/<head>
+   * itself would count everything pushed since as a change once the branch moves.
    */
-  async function strayCheckouts(ref: PrRef, wt: ReviewWorktree): Promise<Array<{ path: string; changes: number; ahead: number }>> {
+  async function strayDiff(path: string, head: string): Promise<string> {
+    const base = (await git(path, ["merge-base", "HEAD", `origin/${head}`]).catch(() => "")).trim() || "HEAD";
+    return git(path, ["-c", "core.quotepath=off", "diff", "--binary", base]);
+  }
+
+  /** Whether the workspace already holds a patch (it reverse-applies to the workspace's files). */
+  async function workspaceHasPatch(wt: ReviewWorktree, diff: string): Promise<boolean> {
+    const file = join(tmpdir(), `ghpr-has-${randomUUID()}.patch`);
+    await writeFile(file, diff.endsWith("\n") ? diff : `${diff}\n`, "utf8");
+    try {
+      await git(wt.path, ["apply", "--check", "-R", "--whitespace=nowarn", file]);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      await unlink(file).catch(() => undefined);
+    }
+  }
+
+  /**
+   * Other checkouts of this repo on the PR branch that hold changes not on
+   * the PR: work the panel doesn't know about, which is easy to forget (and to
+   * reply to as if it were pushed). inWorkspace: those changes are already in
+   * the workspace (imported), so the checkout's copy can be discarded.
+   */
+  async function strayCheckouts(
+    ref: PrRef,
+    wt: ReviewWorktree,
+  ): Promise<Array<{ path: string; changes: number; ahead: number; inWorkspace: boolean }>> {
     const source = (await checkoutMap()).get(`${ref.owner}/${ref.repo}`.toLowerCase());
     if (source === undefined) return [];
     const listing = await git(source, ["worktree", "list", "--porcelain"]).catch(() => "");
-    const out: Array<{ path: string; changes: number; ahead: number }> = [];
+    const out: Array<{ path: string; changes: number; ahead: number; inWorkspace: boolean }> = [];
     for (const block of listing.split("\n\n")) {
       const path = block.match(/^worktree (.+)$/m)?.[1];
       const branch = block.match(/^branch refs\/heads\/(.+)$/m)?.[1];
       if (path === undefined || path === wt.path || path.startsWith(worktreesRoot) || branch !== wt.headRefName) continue;
       const changes = (await git(path, ["status", "--porcelain", "--untracked-files=no"]).catch(() => "")).split("\n").filter((l) => l.trim() !== "").length;
       const ahead = Number((await git(path, ["rev-list", "--count", `origin/${wt.headRefName}..HEAD`]).catch(() => "0")).trim()) || 0;
-      if (changes > 0 || ahead > 0) out.push({ path, changes, ahead });
+      if (changes === 0 && ahead === 0) continue;
+      const diff = await strayDiff(path, wt.headRefName).catch(() => "");
+      if (diff.trim() === "") continue;
+      out.push({ path, changes, ahead, inWorkspace: await workspaceHasPatch(wt, diff) });
     }
     return out;
   }
 
-  /** Copy a stray checkout's changes (vs origin/<head>) into the workspace, uncommitted; the checkout itself is not touched. */
+  /** Copy a stray checkout's changes into the workspace, uncommitted; the checkout itself is not touched. */
   async function workspaceImport(ref: PrRef, path: string): Promise<{ detail: string }> {
     const detail = await getDetail(ref);
     const wt = await requireWorktree(ref, detail.summary);
     assertNoMerge(wt);
-    const strays = await strayCheckouts(ref, wt);
-    if (!strays.some((x) => x.path === path)) throw new Error(`${path} is not a checkout of ${wt.headRefName} with changes.`);
-    const diff = await git(path, ["-c", "core.quotepath=off", "diff", "--binary", `origin/${wt.headRefName}`]);
-    if (diff.trim() === "") return { detail: "Nothing to import." };
+    const stray = (await strayCheckouts(ref, wt)).find((x) => x.path === path);
+    if (stray === undefined) throw new Error(`${path} is not a checkout of ${wt.headRefName} with changes the PR lacks.`);
+    if (stray.inWorkspace) return { detail: `The changes from ${path} are already in the PR workspace.` };
+    const diff = await strayDiff(path, wt.headRefName);
     const file = join(tmpdir(), `ghpr-import-${randomUUID()}.patch`);
     await writeFile(file, diff.endsWith("\n") ? diff : `${diff}\n`, "utf8");
     try {
