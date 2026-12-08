@@ -3575,9 +3575,10 @@ function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; t
   if (st.triage === "done") return { group: "answered", glyph: "✓", text: `marked done — no fix applied here${and}`, tone: "good" };
   if (e.resolved) return { group: "answered", glyph: "✓", text: `resolved on GitHub${and}`, tone: "good" };
   if (replied) {
-    // A question answered, or a push-back, needs no code. Otherwise the reply
-    // likely says it was fixed while nothing was applied or pushed from here.
-    const noCodeNeeded = st.assessment?.verdict === "disagree" || st.assessment?.severity === "question";
+    // Only a push-back (the reviewer is wrong) needs no code. A comment worded
+    // as a question is often a suggestion, so it counts as not addressed until
+    // a fix is applied or pushed, or you mark it done.
+    const noCodeNeeded = st.assessment?.verdict === "disagree";
     return noCodeNeeded
       ? { group: "answered", glyph: "↩", text: "replied — no code change needed", tone: "good" }
       : { group: "todo", glyph: "⚠", text: "replied, but no fix applied or pushed — mark done if fixed elsewhere", tone: "warn" };
