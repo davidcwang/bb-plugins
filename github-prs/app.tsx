@@ -3793,7 +3793,7 @@ function CommentPager({
   if (selected === undefined) return null;
   const label = (e: CommentEntry, n: number) => {
     const st = commentStatus(e);
-    return `${st.glyph} #${n} [${st.text}] ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author})`;
+    return `#${n} [${st.text}] ${e.state.assessment === null ? "" : `${e.state.assessment.priority.toUpperCase()} · `}${commentTitle(e)} — ${commentWhere(e)} (${e.author})`;
   };
   const groups: Array<[string, CommentEntry[]]> = COMMENT_GROUPS.map(([g, name]) => [name, sorted.filter((e) => commentStatus(e).group === g)]);
   const counts = COMMENT_GROUPS.map(([g, name]) => [name, sorted.filter((e) => commentStatus(e).group === g).length] as const).filter(([, n]) => n > 0);
