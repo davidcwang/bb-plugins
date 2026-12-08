@@ -1146,6 +1146,9 @@ function ItemWorkbench({
             Propose fix
           </Button>
         )}
+        {canFix && (fix === null || (fix.status !== "applied" && fix.status !== "pending")) && (
+          <LinkWorkspaceChange rpc={rpc} refObj={refObj} item={item} onChanged={onChanged} onError={onError} />
+        )}
         {resolveId !== null && (
           <Button
             size="sm"
@@ -2343,7 +2346,9 @@ function WorkspaceBar({
                   </p>
                 </>
               )}
-              {integration !== null && <IntegrationResult run={integration} />}
+              {integration !== null && (
+                <IntegrationResult run={integration} onShowWorker={onOpenRun === undefined ? undefined : (t) => onOpenRun("w:integrate", t, "Apply accepted fixes")} />
+              )}
             </section>
           )}
 
@@ -2436,6 +2441,7 @@ function WorkspaceBar({
                 fresh={fresh(validation.review)}
                 busy={busy === "review"}
                 onRun={() => validate("review")}
+                onShowWorker={onOpenRun === undefined ? undefined : (t) => onOpenRun("w:review", t, "Re-review")}
               />
               <ValidationCard
                 title="Build & tests"
@@ -2444,6 +2450,7 @@ function WorkspaceBar({
                 fresh={fresh(validation.tests)}
                 busy={busy === "tests"}
                 onRun={() => validate("tests")}
+                onShowWorker={onOpenRun === undefined ? undefined : (t) => onOpenRun("w:tests", t, "Build & tests")}
               />
             </div>
             <div className="flex justify-end">
@@ -2588,7 +2595,7 @@ function WorkspaceBar({
   );
 }
 
-function IntegrationResult({ run }: { run: Integration }) {
+function IntegrationResult({ run, onShowWorker }: { run: Integration; onShowWorker?: (threadId: string) => void }) {
   const [showWorker, setShowWorker] = useState(false);
   const tone = { applied: "good", merged: "accent", partial: "warn", skipped: "bad" } as const;
   return (
@@ -2619,13 +2626,108 @@ function IntegrationResult({ run }: { run: Integration }) {
       )}
       {run.summary !== "" && <Markdown content={run.summary} className="text-xs" />}
       {run.threadId !== null && (
-        <button type="button" className="text-[10px] text-muted-foreground underline-offset-2 hover:underline" onClick={() => setShowWorker((v) => !v)}>
-          {showWorker ? "Hide worker" : "Show worker"}
+        <button
+          type="button"
+          className="text-[10px] text-muted-foreground underline-offset-2 hover:underline"
+          onClick={() => (onShowWorker !== undefined && run.threadId !== null ? onShowWorker(run.threadId) : setShowWorker((v) => !v))}
+        >
+          {onShowWorker !== undefined ? "Open worker thread" : showWorker ? "Hide worker" : "Show worker"}
         </button>
       )}
       {showWorker && run.threadId !== null && (
         <div className="h-96 overflow-hidden rounded border border-border">
           <ThreadChat threadId={run.threadId} variant="compact" layout="contained" permissionPolicy="editable" className="h-full" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Attach a change already in the PR workspace (imported from another checkout,
+ * or edited by hand) to a comment as its fix, so the comment tracks it through
+ * staged, committed and pushed like a proposed fix.
+ */
+function LinkWorkspaceChange({
+  rpc,
+  refObj,
+  item,
+  onChanged,
+  onError,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  item: string;
+  onChanged: (s: ItemState) => void;
+  onError: (m: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [files, setFiles] = useState<string[] | null>(null);
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [busy, setBusy] = useState(false);
+  const toggle = () => {
+    if (!open) rpc.call("workspace_files", refObj).then(setFiles, (c) => onError(describe(c)));
+    setOpen((v) => !v);
+  };
+  return (
+    <div className="relative">
+      <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={toggle}>
+        <Icon name="Link" className="size-3.5" />
+        Link a workspace change
+      </Button>
+      {open && (
+        <div className="absolute right-0 z-20 mt-1 w-[28rem] space-y-2 rounded-md border border-border bg-popover p-2 text-xs shadow-lg">
+          <p className="text-muted-foreground">Pick the files in the PR workspace that hold this comment's change (compared to the PR branch on GitHub).</p>
+          {files === null ? (
+            <Spinner label="Reading the workspace…" />
+          ) : files.length === 0 ? (
+            <p>The workspace has no changes compared to the PR branch.</p>
+          ) : (
+            <ul className="max-h-60 space-y-0.5 overflow-y-auto">
+              {files.map((f) => (
+                <li key={f}>
+                  <label className="flex items-center gap-2 font-mono">
+                    <input
+                      type="checkbox"
+                      checked={picked.has(f)}
+                      onChange={(e) => {
+                        const next = new Set(picked);
+                        if (e.target.checked) next.add(f);
+                        else next.delete(f);
+                        setPicked(next);
+                      }}
+                    />
+                    <span className="truncate" title={f}>
+                      {f}
+                    </span>
+                  </label>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" size="sm" className="h-6 text-[11px]" onClick={() => setOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              className="h-6 text-[11px]"
+              disabled={busy || picked.size === 0}
+              onClick={() => {
+                setBusy(true);
+                rpc
+                  .call("fix_attach", { ref: refObj, item, paths: [...picked], summary: "" })
+                  .then((st) => {
+                    onChanged(st);
+                    setOpen(false);
+                  })
+                  .catch((c) => onError(describe(c)))
+                  .finally(() => setBusy(false));
+              }}
+            >
+              Attach {picked.size > 0 ? `${picked.size} file${picked.size === 1 ? "" : "s"}` : ""}
+            </Button>
+          </div>
         </div>
       )}
     </div>
@@ -2672,6 +2774,7 @@ function ValidationCard({
   fresh,
   busy,
   onRun,
+  onShowWorker,
 }: {
   title: string;
   blurb: string;
@@ -2679,6 +2782,8 @@ function ValidationCard({
   fresh: boolean;
   busy: boolean;
   onRun: () => void;
+  /** Open the worker's thread in the discussion pane instead of inline. */
+  onShowWorker?: (threadId: string) => void;
 }) {
   const [showWorker, setShowWorker] = useState(false);
   const [openCheck, setOpenCheck] = useState<number | null>(null);
@@ -2742,8 +2847,12 @@ function ValidationCard({
             </ul>
           )}
           {run.threadId !== null && (
-            <button type="button" className="text-[10px] text-muted-foreground underline-offset-2 hover:underline" onClick={() => setShowWorker((v) => !v)}>
-              {showWorker ? "Hide worker" : "Show worker"}
+            <button
+              type="button"
+              className="text-[10px] text-muted-foreground underline-offset-2 hover:underline"
+              onClick={() => (onShowWorker !== undefined && run.threadId !== null ? onShowWorker(run.threadId) : setShowWorker((v) => !v))}
+            >
+              {onShowWorker !== undefined ? "Open worker thread" : showWorker ? "Hide worker" : "Show worker"}
             </button>
           )}
           {showWorker && run.threadId !== null && (

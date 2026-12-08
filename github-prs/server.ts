@@ -262,6 +262,11 @@ export const rpcContract = defineRpcContract({
   merge_commit: { input: prRefSchema, output: z.object({ detail: z.string() }) },
   merge_abort: { input: prRefSchema, output: z.object({ ok: z.literal(true) }) },
   workspace_import: { input: z.object({ ref: prRefSchema, path: z.string().min(1) }), output: z.object({ detail: z.string() }) },
+  fix_attach: {
+    input: z.object({ ref: prRefSchema, item: z.string(), paths: z.array(z.string().min(1)).max(100), summary: z.string().max(4000).default("") }),
+    output: itemStateSchema,
+  },
+  workspace_files: { input: prRefSchema, output: z.array(z.string()) },
   /** The workspace's worker threads (merge resolution, applying fixes, validation, commit message), for the discussion pane. */
   workspace_runs: {
     input: prRefSchema,
@@ -2907,6 +2912,13 @@ export default async function plugin(bb: BbPluginApi) {
     const wt = known ?? (await readWorktree(ref));
     if (wt === null) return;
     const files = fileStates(wt);
+    // During a merge git stages every file the merge touched, so staged-ness
+    // says nothing about a fix; a fix already in the unpushed commits is committed.
+    const committedFiles = new Set(
+      wt.ahead > 0 && wt.upstreamSha !== ""
+        ? (await git(wt.path, ["-c", "core.quotepath=off", "diff", "--name-only", `${wt.upstreamSha}..HEAD`]).catch(() => "")).split("\n").filter((l) => l !== "")
+        : [],
+    );
     const state = await readState(ref);
     let changed = false;
     for (const it of Object.values(state.items)) {
@@ -2914,8 +2926,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (fix === null || fix === undefined) continue;
       let stage: "unstaged" | "staged" | "committed" | null = null;
       if (fix.status === "applied" && (fix.pushedAt ?? null) === null) {
-        const mine = patchFiles(fix.patch).map((p) => files.get(p));
-        if (mine.some((s) => s?.unstaged === true)) stage = "unstaged";
+        const paths = patchFiles(fix.patch);
+        const mine = paths.map((p) => files.get(p));
+        if (wt.merging && paths.length > 0 && paths.some((p) => committedFiles.has(p))) stage = "committed";
+        else if (mine.some((s) => s?.unstaged === true)) stage = "unstaged";
         else if (mine.some((s) => s?.staged === true)) stage = "staged";
         else if (wt.ahead > 0) stage = "committed";
       }
@@ -3402,6 +3416,12 @@ export default async function plugin(bb: BbPluginApi) {
     return git(path, ["-c", "core.quotepath=off", "diff", "--binary", base]);
   }
 
+  const importKey = (ref: PrRef, path: string) => `import:${prKey(ref)}:${path}`;
+  async function diffHash(diff: string): Promise<string> {
+    const { createHash } = await import("node:crypto");
+    return createHash("sha1").update(diff).digest("hex").slice(0, 16);
+  }
+
   /** Whether the workspace already holds a patch (it reverse-applies to the workspace's files). */
   async function workspaceHasPatch(wt: ReviewWorktree, diff: string): Promise<boolean> {
     const file = join(tmpdir(), `ghpr-has-${randomUUID()}.patch`);
@@ -3439,7 +3459,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (changes === 0 && ahead === 0) continue;
       const diff = await strayDiff(path, wt.headRefName).catch(() => "");
       if (diff.trim() === "") continue;
-      out.push({ path, changes, ahead, inWorkspace: await workspaceHasPatch(wt, diff) });
+      const imported = (await bb.storage.kv.get<string>(importKey(ref, path))) === (await diffHash(diff));
+      out.push({ path, changes, ahead, inWorkspace: imported || (await workspaceHasPatch(wt, diff)) });
     }
     return out;
   }
@@ -3462,6 +3483,9 @@ export default async function plugin(bb: BbPluginApi) {
     } finally {
       await unlink(file).catch(() => undefined);
     }
+    // Remember it: once the workspace changes further (a merge, say) the patch
+    // no longer reverse-applies, but the checkout's copy is still imported.
+    await bb.storage.kv.set(importKey(ref, path), await diffHash(diff));
     await storeWorktree(ref, wt);
     await syncFixStages(ref);
     await recheckFixes(ref);
@@ -3469,6 +3493,47 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       detail: `Imported the changes from ${path} into the PR workspace (uncommitted; untracked files are not copied). ${path} is unchanged — discard its copy once this is pushed.`,
     };
+  }
+
+  /**
+   * Record a change made in the workspace outside a proposed fix (imported from
+   * another checkout, edited by hand or in a discussion) as this comment's
+   * applied fix: its diff vs origin/<head> for the given files. From then on
+   * the comment tracks it like any fix: staged, committed, pushed.
+   */
+  async function fixAttach(ref: PrRef, item: string, paths: string[], summary: string): Promise<ItemState> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    if (paths.length === 0) throw new Error("Pick the files that hold this comment's change.");
+    const patch = await git(wt.path, ["-c", "core.quotepath=off", "diff", wt.upstreamSha !== "" ? wt.upstreamSha : "HEAD", "--", ...paths]);
+    if (patch.trim() === "") throw new Error("Those files have no changes in the workspace compared to the PR branch.");
+    const now = new Date().toISOString();
+    const out = await mutateItem(ref, item, (it) => {
+      it.fix = {
+        status: "applied",
+        summary: summary.trim() === "" ? "Change made in the PR workspace outside a proposed fix." : summary.trim(),
+        patch,
+        notes: [],
+        error: null,
+        threadId: null,
+        appliedAt: now,
+        pushedAt: null,
+        conflict: null,
+        acceptedAt: null,
+        stage: null,
+      };
+    });
+    await syncFixStages(ref);
+    realtimePing(ref);
+    return (await readState(ref)).items[item] ?? out;
+  }
+
+  /** Files changed in the workspace vs the PR branch (committed or not), for attaching to a comment. */
+  async function workspaceFiles(ref: PrRef): Promise<string[]> {
+    const wt = await readWorktree(ref);
+    if (wt === null) return [];
+    const base = wt.upstreamSha !== "" ? wt.upstreamSha : "HEAD";
+    return (await git(wt.path, ["-c", "core.quotepath=off", "diff", "--name-only", base]).catch(() => "")).split("\n").filter((l) => l !== "");
   }
 
   /** Worker threads that ran in (or on) the workspace, newest kinds first; each can be opened in the discussion pane. */
@@ -3590,6 +3655,8 @@ export default async function plugin(bb: BbPluginApi) {
     merge_abort: (ref) => mergeAbort(ref),
     workspace_import: ({ ref, path }) => workspaceImport(ref, path),
     workspace_runs: (ref) => workspaceRuns(ref),
+    fix_attach: ({ ref, item, paths, summary }) => fixAttach(ref, item, paths, summary),
+    workspace_files: (ref) => workspaceFiles(ref),
     fix_discard: ({ ref, item }) => mutateItem(ref, item, (it) => void (it.fix = null)),
     checkout_get: (ref) => checkoutFor(ref, null),
   });
