@@ -2040,11 +2040,14 @@ function WorkspaceBar({
   onError,
   compact = false,
   onOpen,
+  onOpenRun,
 }: {
   rpc: Rpc;
   refObj: PrRef;
   hasCheckout: boolean;
   onError: (m: string) => void;
+  /** Show a workspace worker's thread in the discussion pane. */
+  onOpenRun?: (item: string, threadId: string, label: string) => void;
   /** One-line summary (top of every tab) that links to the Workspace tab. */
   compact?: boolean;
   onOpen?: () => void;
@@ -2252,6 +2255,12 @@ function WorkspaceBar({
                 <p className="text-green-600 dark:text-green-400">No conflicts left. Review the merge result below, then commit it.</p>
               )}
               {merge?.status === "resolving" && <Spinner label="Claude is resolving the conflicts in the workspace…" />}
+              {merge?.threadId !== null && merge?.threadId !== undefined && onOpenRun !== undefined && (
+                <Button size="sm" variant="outline" className="h-6 text-[11px]" onClick={() => onOpenRun("w:merge", merge.threadId as string, `Resolve merge of ${merge.target}`)}>
+                  <Icon name="MessagesSquare" className="size-3.5" />
+                  Open worker thread
+                </Button>
+              )}
               {merge?.status === "failed" && <p className="text-destructive">{merge.error}</p>}
               {merge?.status === "resolved" && (
                 <div className="space-y-1">
@@ -2769,6 +2778,20 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
     [setSavedDiscuss],
   );
   const [discussBusy, setDiscussBusy] = useState<string | null>(null);
+  type Run = { item: string; label: string; threadId: string; status: string };
+  const [runs, setRuns] = useState<Run[]>([]);
+  const loadRuns = useCallback(() => {
+    rpc.call("workspace_runs", refObj).then(setRuns, () => undefined);
+  }, [rpc, refObj.owner, refObj.repo, refObj.number]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => loadRuns(), [loadRuns]);
+  useRealtime(CHANGED, (payload: unknown) => {
+    if ((payload as { key?: string })?.key === prKey(refObj)) loadRuns();
+  });
+  /** Show a workspace worker's thread in the discussion pane. */
+  const openRun = useCallback(
+    (item: string, threadId: string, label: string) => setDiscuss({ item, threadId, label }),
+    [setDiscuss],
+  );
   const [selectedFinding, setSelectedFindingState] = useRemembered<string | null>(`ghpr:${prKey(refObj)}:finding`, null);
   const [selectedComment, setSelectedCommentState] = useRemembered<string | null>(`ghpr:${prKey(refObj)}:comment`, null);
   const splitRef = useRef<HTMLDivElement | null>(null);
@@ -2852,7 +2875,15 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
     try {
       const raw = window.localStorage.getItem(`ghpr:${key}:discuss`);
       const saved = raw === null ? null : (JSON.parse(raw) as { item: string; label: string });
-      if (saved !== null && typeof saved.item === "string") {
+      if (saved !== null && typeof saved.item === "string" && saved.item.startsWith("w:")) {
+        rpc.call("workspace_runs", refObj).then(
+          (list) => {
+            const run = list.find((r) => r.item === saved.item);
+            if (run !== undefined) setDiscussState({ item: run.item, threadId: run.threadId, label: run.label });
+          },
+          () => undefined,
+        );
+      } else if (saved !== null && typeof saved.item === "string") {
         const label = saved.label ?? saved.item;
         // Coming back to a PR reopens the pane without starting anything new.
         rpc.call("discuss_open", { ref: refObj, item: saved.item, create: false }).then(
@@ -3262,7 +3293,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
         </div>
       )}
 
-      {tab === "workspace" && <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} />}
+      {tab === "workspace" && <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} onOpenRun={openRun} />}
 
       {tab === "walkthrough" && (
         <WalkthroughView
@@ -3360,6 +3391,11 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
               <select
                 value={discuss.item}
                 onChange={(e) => {
+                  const run = runs.find((r) => r.item === e.target.value);
+                  if (run !== undefined) {
+                    if (run.item !== discuss.item || run.threadId !== discuss.threadId) openRun(run.item, run.threadId, run.label);
+                    return;
+                  }
                   const picked = discussTargets.find((t) => t.item === e.target.value);
                   if (picked === undefined || picked.item === discuss.item) return;
                   // Browsing only switches to an existing discussion; starting one is an explicit click.
@@ -3371,7 +3407,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                 aria-label="Switch comment thread"
                 className="h-7 min-w-0 flex-1 truncate rounded-md border border-border bg-background px-2 font-mono text-xs outline-none focus:border-primary/50"
               >
-                {discussTargets.every((t) => t.item !== discuss.item) && (
+                {discussTargets.every((t) => t.item !== discuss.item) && runs.every((r) => r.item !== discuss.item) && (
                   <option value={discuss.item}>{discuss.label}</option>
                 )}
                 <optgroup label="Review threads">
@@ -3392,6 +3428,16 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                       </option>
                     ))}
                 </optgroup>
+                {runs.length > 0 && (
+                  <optgroup label="Workspace runs">
+                    {runs.map((r) => (
+                      <option key={r.item} value={r.item}>
+                        {r.status === "running" || r.status === "resolving" ? "● " : ""}
+                        {r.label} — {r.status}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
                 {discussTargets.some((t) => t.group === "finding") && (
                   <optgroup label="Review findings">
                     {discussTargets
@@ -3411,7 +3457,9 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             <div className="truncate text-[10px] text-muted-foreground">
               {discussBusy !== null
                 ? "Opening discussion…"
-                : "Ask for a reply draft or a code change — results land on the comment card."}
+                : discuss.item.startsWith("w:")
+                  ? "The worker doing this run in the PR workspace — follow along, or message it to steer. Results land in the Workspace tab."
+                  : "Ask for a reply draft or a code change — results land on the comment card."}
             </div>
           </div>
           {discuss.threadId === "" ? (

@@ -262,6 +262,11 @@ export const rpcContract = defineRpcContract({
   merge_commit: { input: prRefSchema, output: z.object({ detail: z.string() }) },
   merge_abort: { input: prRefSchema, output: z.object({ ok: z.literal(true) }) },
   workspace_import: { input: z.object({ ref: prRefSchema, path: z.string().min(1) }), output: z.object({ detail: z.string() }) },
+  /** The workspace's worker threads (merge resolution, applying fixes, validation, commit message), for the discussion pane. */
+  workspace_runs: {
+    input: prRefSchema,
+    output: z.array(z.object({ item: z.string(), label: z.string(), threadId: z.string(), status: z.string() })),
+  },
 });
 
 const LIST_KEY = "prlist";
@@ -3466,6 +3471,21 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
+  /** Worker threads that ran in (or on) the workspace, newest kinds first; each can be opened in the discussion pane. */
+  async function workspaceRuns(ref: PrRef): Promise<Array<{ item: string; label: string; threadId: string; status: string }>> {
+    const out: Array<{ item: string; label: string; threadId: string; status: string }> = [];
+    const merge = await bb.storage.kv.get<MergeRun>(mergeKey(ref));
+    if (merge?.threadId) out.push({ item: "w:merge", label: `Resolve merge of ${merge.target}`, threadId: merge.threadId, status: merge.status });
+    const integration = await bb.storage.kv.get<Integration>(integrationKey(ref));
+    if (integration?.threadId) out.push({ item: "w:integrate", label: "Apply accepted fixes", threadId: integration.threadId, status: integration.status });
+    const validation = await readValidation(ref);
+    if (validation.review?.threadId) out.push({ item: "w:review", label: "Re-review", threadId: validation.review.threadId, status: validation.review.status });
+    if (validation.tests?.threadId) out.push({ item: "w:tests", label: "Build & tests", threadId: validation.tests.threadId, status: validation.tests.status });
+    const cm = await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref));
+    if (cm?.threadId) out.push({ item: "w:commitmsg", label: "Commit message", threadId: cm.threadId, status: cm.status });
+    return out;
+  }
+
   // ---- RPC ----
   bb.rpc.register(rpcContract, {
     prs_list: ({ refresh }) => listPrs(refresh),
@@ -3569,6 +3589,7 @@ export default async function plugin(bb: BbPluginApi) {
     merge_commit: (ref) => mergeCommit(ref),
     merge_abort: (ref) => mergeAbort(ref),
     workspace_import: ({ ref, path }) => workspaceImport(ref, path),
+    workspace_runs: (ref) => workspaceRuns(ref),
     fix_discard: ({ ref, item }) => mutateItem(ref, item, (it) => void (it.fix = null)),
     checkout_get: (ref) => checkoutFor(ref, null),
   });
