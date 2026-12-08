@@ -209,6 +209,21 @@ export const rpcContract = defineRpcContract({
       staged: z.array(z.string()),
       commitMessage: z.object({ status: z.enum(["running", "ready", "failed"]), message: z.string(), threadId: z.string().nullable() }).nullable(),
       integration: integrationSchema.nullable(),
+      /** Why the workspace couldn't be set up or refreshed last time. */
+      workspaceError: z.string().nullable(),
+      merge: z
+        .object({
+          from: z.enum(["base", "head"]),
+          target: z.string(),
+          status: z.enum(["conflicted", "resolving", "resolved", "failed"]),
+          threadId: z.string().nullable(),
+          summary: z.string(),
+          build: z.enum(["pass", "fail", "skipped"]).nullable(),
+          error: z.string().nullable(),
+        })
+        .nullable(),
+      /** Other checkouts on the PR branch with changes the PR doesn't have. */
+      strays: z.array(z.object({ path: z.string(), changes: z.number(), ahead: z.number() })),
     }),
   },
   workspace_stage: {
@@ -241,6 +256,12 @@ export const rpcContract = defineRpcContract({
     output: validationStateSchema,
   },
   workspace_discard: { input: prRefSchema, output: z.object({ ok: z.literal(true) }) },
+  /** Merge origin/<base> ("base") or origin/<head> ("head") into the workspace. */
+  workspace_update: { input: z.object({ ref: prRefSchema, from: z.enum(["base", "head"]) }), output: z.object({ detail: z.string() }) },
+  merge_resolve: { input: z.object({ ref: prRefSchema, guidance: z.string().max(4000).default("") }), output: z.object({ ok: z.literal(true) }) },
+  merge_commit: { input: prRefSchema, output: z.object({ detail: z.string() }) },
+  merge_abort: { input: prRefSchema, output: z.object({ ok: z.literal(true) }) },
+  workspace_import: { input: z.object({ ref: prRefSchema, path: z.string().min(1) }), output: z.object({ detail: z.string() }) },
 });
 
 const LIST_KEY = "prlist";
@@ -593,18 +614,31 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (cause) {
       bb.log.warn(`cannot read reposDir ${reposDir}: ${describe(cause)}`);
     }
-    await Promise.all(
+    // Only primary clones count: a linked worktree (an agent session's ticket
+    // worktree, say) shares the origin URL, and picking it would make the plugin
+    // read from, or add workspaces off, a checkout someone is working in. With
+    // several primary clones, prefer the one named like the repo, then the first
+    // by name, so the choice never depends on which git call finished first.
+    const found = await Promise.all(
       entries.map(async (name) => {
         const dir = join(reposDir, name);
         try {
+          const [gitDir, commonDir] = (await git(dir, ["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir"])).trim().split("\n");
+          if (gitDir !== commonDir) return null;
           const origin = (await git(dir, ["remote", "get-url", "origin"])).trim();
           const m = origin.match(/github\.com[:/]([^/]+)\/([^/\s]+?)(?:\.git)?$/i);
-          if (m) map.set(`${m[1]}/${m[2]}`.toLowerCase(), dir);
+          return m ? { name, dir, repo: m[2].toLowerCase(), key: `${m[1]}/${m[2]}`.toLowerCase() } : null;
         } catch {
-          /* not a git repo or no origin */
+          return null; /* not a git repo or no origin */
         }
       }),
     );
+    const rank = (c: { name: string; repo: string }) => (c.name.toLowerCase() === c.repo ? 0 : 1);
+    for (const c of found
+      .filter((c): c is NonNullable<typeof c> => c !== null)
+      .sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))) {
+      if (!map.has(c.key)) map.set(c.key, c.dir);
+    }
     checkoutCache = { at: Date.now(), map };
     return map;
   }
@@ -874,7 +908,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function readWorktree(ref: PrRef): Promise<ReviewWorktree | null> {
     const saved = await bb.storage.kv.get<ReviewWorktree>(worktreeKey(ref));
     if (saved === undefined) return null;
-    const live = await inspectWorktree(saved.path, saved.headRefName).catch(() => null);
+    const live = await inspectWorktree(saved.path, saved.headRefName, saved.baseRefName).catch(() => null);
     if (live === null) {
       await bb.storage.kv.delete(worktreeKey(ref));
       return null;
@@ -886,7 +920,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function inspectWorktree(
     dir: string,
     head: string,
-  ): Promise<Pick<ReviewWorktree, "headSha" | "upstreamSha" | "changes" | "ahead" | "behind">> {
+    base?: string,
+  ): Promise<Pick<ReviewWorktree, "headSha" | "upstreamSha" | "changes" | "ahead" | "behind" | "baseBehind" | "merging" | "conflicts">> {
     const headSha = (await git(dir, ["rev-parse", "HEAD"])).trim();
     const upstreamSha = await git(dir, ["rev-parse", `origin/${head}`]).then((s) => s.trim()).catch(() => "");
     const changes = (await git(dir, ["-c", "core.quotepath=off", "status", "--porcelain"]))
@@ -898,22 +933,32 @@ export default async function plugin(bb: BbPluginApi) {
       ahead = Number((await git(dir, ["rev-list", "--count", `${upstreamSha}..HEAD`])).trim()) || 0;
       behind = await git(dir, ["merge-base", "--is-ancestor", upstreamSha, "HEAD"]).then(() => false, () => true);
     }
-    return { headSha, upstreamSha, changes, ahead, behind };
+    const baseBehind =
+      base === undefined || base === "" ? 0 : Number((await git(dir, ["rev-list", "--count", `HEAD..origin/${base}`]).catch(() => "0")).trim()) || 0;
+    const mergeHead = await git(dir, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).then((x) => x.trim(), () => "");
+    const conflicts =
+      mergeHead === ""
+        ? []
+        : (await git(dir, ["-c", "core.quotepath=off", "diff", "--name-only", "--diff-filter=U"]).catch(() => ""))
+            .split("\n")
+            .filter((l) => l.trim() !== "");
+    return { headSha, upstreamSha, changes, ahead, behind, baseBehind, merging: mergeHead !== "", conflicts };
   }
 
-  /** Where code is read, patched, and applied for a PR: its workspace, else (no workspace possible) the checkout. */
+  /** Where code is patched and applied for a PR: its workspace only, never a checkout under the repos directory. */
   async function codeDirFor(ref: PrRef): Promise<string | null> {
-    const wt = await readWorktree(ref);
-    if (wt !== null) return wt.path;
-    return (await checkoutFor(ref, null))?.path ?? null;
+    return (await readWorktree(ref))?.path ?? null;
   }
 
   const worktreeRefreshes = new Map<string, Promise<ReviewWorktree | null>>();
+  /** Why the last workspace refresh failed, per PR; cleared on success. */
+  const worktreeErrors = new Map<string, string>();
   /**
    * Fetch the PR head and base from origin and point the PR's worktree at the
    * fetched head, creating it on first use. Concurrent callers for one PR share
    * a refresh. Returns null when there is no local checkout to add the worktree
-   * from or git fails; callers then fall back to the working checkout.
+   * from or git fails (the reason is kept in worktreeErrors). Nothing ever
+   * falls back to writing into the checkout.
    */
   function ensureWorktree(ref: PrRef, summary: { headRefName: string; baseRefName: string }): Promise<ReviewWorktree | null> {
     const key = prKey(ref);
@@ -924,9 +969,21 @@ export default async function plugin(bb: BbPluginApi) {
     return task;
   }
 
+  /** The PR workspace, refreshed, or an error saying why there is none. Writes go nowhere else. */
+  async function requireWorktree(ref: PrRef, summary: { headRefName: string; baseRefName: string }): Promise<ReviewWorktree> {
+    const wt = await ensureWorktree(ref, summary);
+    if (wt !== null) return wt;
+    throw new Error(
+      `The PR workspace couldn't be set up (${worktreeErrors.get(prKey(ref)) ?? "unknown error"}). Fixes are only applied in the PR workspace, never in your checkouts; fix the cause and try again.`,
+    );
+  }
+
   async function refreshWorktree(ref: PrRef, summary: { headRefName: string; baseRefName: string }): Promise<ReviewWorktree | null> {
     const source = (await checkoutMap()).get(`${ref.owner}/${ref.repo}`.toLowerCase());
-    if (source === undefined) return null;
+    if (source === undefined) {
+      worktreeErrors.set(prKey(ref), `No primary clone of ${ref.owner}/${ref.repo} under the repos directory to add the workspace from.`);
+      return null;
+    }
     const dir = worktreeDir(ref);
     const { headRefName: head, baseRefName: base } = summary;
     try {
@@ -947,7 +1004,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (live) {
         // Move to the fetched head — but never over changes the author applied
         // here and hasn't pushed; those stay until pushed or discarded.
-        const now = await inspectWorktree(dir, head);
+        const now = await inspectWorktree(dir, head, base);
         if (now.changes.length === 0 && now.ahead === 0) {
           await git(dir, ["reset", "--quiet", "--hard", `origin/${head}`]);
         }
@@ -961,15 +1018,17 @@ export default async function plugin(bb: BbPluginApi) {
         headRefName: head,
         baseRefName: base,
         refreshedAt: new Date().toISOString(),
-        ...(await inspectWorktree(dir, head)),
+        ...(await inspectWorktree(dir, head, base)),
         depsHash: previous?.depsHash ?? "",
         depsError: previous?.depsError ?? null,
       };
       Object.assign(worktree, await prefetchDeps(dir, worktree.depsHash));
       await bb.storage.kv.set(worktreeKey(ref), worktree);
+      worktreeErrors.delete(prKey(ref));
       return worktree;
     } catch (cause) {
       bb.log.warn(`review worktree for ${prKey(ref)}: ${describe(cause)}`);
+      worktreeErrors.set(prKey(ref), describe(cause));
       return null;
     }
   }
@@ -1248,9 +1307,9 @@ export default async function plugin(bb: BbPluginApi) {
   /**
    * Where the worker reads code. With a worktree, that is the PR head; the
    * working checkout is then mentioned only so the worker does not read from
-   * it — except for "fix", whose patch must apply to the working checkout.
+   * it. Without one, the checkout is a read-only fallback.
    */
-  function prContextText(detail: PrDetail, worktree: ReviewWorktree | null, purpose: "read" | "fix" = "read"): string {
+  function prContextText(detail: PrDetail, worktree: ReviewWorktree | null): string {
     const s = detail.summary;
     const where: string[] = [];
     if (worktree !== null) {
@@ -1263,7 +1322,7 @@ export default async function plugin(bb: BbPluginApi) {
           (worktree.behind ? ` NOTE: the PR head on GitHub has moved past what these local changes sit on (origin/${worktree.headRefName} is ${worktree.upstreamSha.slice(0, 12)}); mention it if it matters.` : "") +
           ` Don't edit files or run git write commands in it unless the author explicitly asks you to in a discussion; patches go through ghpr_publish_fix and the author applies them.` +
           (worktree.depsHash !== ""
-            ? ` Its Go dependencies (including private ones such as the generated pt-apis packages from cape.buf.dev) are already downloaded into the module cache (\`go env GOMODCACHE\`), so never fetch modules yourself — your sandbox can't reach private registries. Build and test offline: \`GOPROXY=off GOFLAGS=-mod=mod GOCACHE=$TMPDIR/gocache go build ./...\` (same env for go vet / go test). To read a dependency's code or generated types (e.g. proto field names and JSON tags), read it in the module cache; \`go list -m -f '{{.Dir}}' <module>\` prints its directory.`
+            ? ` Its Go dependencies (including private ones, such as generated proto packages from a private registry) are already downloaded into the module cache (\`go env GOMODCACHE\`), so never fetch modules yourself — your sandbox can't reach private registries. Build and test offline: \`GOPROXY=off GOFLAGS=-mod=mod GOCACHE=$TMPDIR/gocache go build ./...\` (same env for go vet / go test). To read a dependency's code or generated types (e.g. proto field names and JSON tags), read it in the module cache; \`go list -m -f '{{.Dir}}' <module>\` prints its directory.`
             : worktree.depsError !== null
               ? ` Downloading its dependencies failed (${worktree.depsError.split("\n")[0]}), so private modules may be missing; say so rather than guessing at their contents.`
               : "") +
@@ -1274,13 +1333,9 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (detail.checkout !== null) {
       const c = detail.checkout;
-      if (purpose === "fix" && worktree === null) {
+      if (worktree === null) {
         where.push(
-          `The author's working checkout is at ${JSON.stringify(c.path)} (on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). No PR workspace could be set up, so proposed patches are applied there; generate them against its files as they are on disk.`,
-        );
-      } else if (worktree === null) {
-        where.push(
-          `The repo is checked out locally at ${JSON.stringify(c.path)} (currently on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). The PR head could not be fetched into a separate worktree, so read code there, but for any file that may differ from the PR trust \`gh pr diff\` and \`gh api repos/${s.owner}/${s.repo}/contents/<path>?ref=${s.headRefName} -H "Accept: application/vnd.github.raw"\` over the files on disk.`,
+          `The repo is checked out locally at ${JSON.stringify(c.path)} (currently on branch ${c.branch ?? "?"}; the PR branch is ${s.headRefName}). The PR head could not be fetched into a separate worktree, so read code there (read only: never edit it or run git write commands in it), but for any file that may differ from the PR trust \`gh pr diff\` and \`gh api repos/${s.owner}/${s.repo}/contents/<path>?ref=${s.headRefName} -H "Accept: application/vnd.github.raw"\` over the files on disk.`,
         );
       } else {
         where.push(
@@ -1329,19 +1384,14 @@ export default async function plugin(bb: BbPluginApi) {
     if (detail.checkout === null) {
       throw new Error(`No local checkout for ${ref.owner}/${ref.repo} under the configured repos directory.`);
     }
-    const worktree = await ensureWorktree(ref, detail.summary);
+    const worktree = await requireWorktree(ref, detail.summary);
     const key = prKey(ref);
-    const codeDir = worktree?.path ?? detail.checkout.path;
-    const branchWarning =
-      worktree !== null || detail.checkout.onPrBranch
-        ? null
-        : `NOTE: the working checkout is on branch ${detail.checkout.branch ?? "?"}, not the PR branch ${detail.summary.headRefName}. Still generate the patch against the files as they are on disk there; mention the branch mismatch in the summary.`;
+    const codeDir = worktree.path;
     const prompt = [
       `You are proposing the code change that addresses one review comment on GitHub PR ${key}.`,
-      prContextText(detail, worktree, "fix"),
+      prContextText(detail, worktree),
       threadContextText(detail, item),
       guidance.trim() === "" ? null : `Guidance from the author: ${guidance.trim()}`,
-      branchWarning,
       `Work READ-ONLY: never edit, create, or delete files, and never run git write commands. Read the code at ${JSON.stringify(codeDir)}, decide the minimal change that addresses the comment, and produce one unified diff against the files as they are on disk there (standard \`diff --git a/... b/...\` format with a diff --git line per file, paths relative to the repo root). Verify it applies by writing it to a file under $TMPDIR and running \`git -C ${codeDir} apply --check <file>\` — that command does not modify anything. Don't copy the repo anywhere to test the patch; the author applies it to the workspace from the panel, and tests can run there afterwards. Then publish it with the ghpr_publish_fix tool, including "notes": one inline note per meaningful change — { path, startLine, endLine, note } with line numbers on the NEW (patched) side of that file's hunk, saying in one or two sentences what that change does and why, like a code-review comment on those lines — (item ${JSON.stringify(item)}): a two-to-four-sentence summary of what the change does and why, plus the patch. Reply here with one line and stop. The author previews the patch in the PR panel and applies it from there.`,
     ]
       .filter((x): x is string => x !== null)
@@ -1908,6 +1958,26 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: "ghpr_report_merge",
+    description: "Report the result of resolving the merge conflicts in the PR workspace: how each file was resolved and whether it builds.",
+    presentation: { label: { pending: "Reporting merge resolution", completed: "Reported merge resolution" } },
+    parameters: z.object({
+      summary: z.string().min(1).max(4000),
+      build: z.enum(["pass", "fail", "skipped"]),
+    }),
+    async execute({ summary, build }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ok = await finishMerge(parseKey(meta.ghprPr), threadId, { summary, build });
+        return ok ? "Recorded in the PR panel." : toolError("This run is no longer the active one; nothing recorded.");
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
     name: "ghpr_report_validation",
     description:
       "Report the result of re-reviewing or testing the PR workspace's local changes (kind from your prompt). The author sees it in the PR panel before pushing.",
@@ -2457,6 +2527,14 @@ export default async function plugin(bb: BbPluginApi) {
           "You apply the author's accepted fixes to one PR's workspace in a single pass, merging overlapping ones, then report with ghpr_report_integration. You may edit files in that PR workspace only; never commit, push, stash, reset, copy the repo, or post to GitHub.",
       };
     }
+    if (kind === "merge") {
+      return {
+        tools: ["ghpr_report_merge"],
+        skills: [],
+        instructions:
+          "You resolve the merge conflicts in one PR's workspace, then report with ghpr_report_merge. You may edit files and `git add` resolved files in that PR workspace only; never commit, continue or abort the merge, reset, stash, push, copy the repo, or post to GitHub.",
+      };
+    }
     if (kind === "validate") {
       return {
         tools: ["ghpr_report_validation"],
@@ -2470,7 +2548,7 @@ export default async function plugin(bb: BbPluginApi) {
         tools: ["ghpr_publish_draft", "ghpr_publish_fix", "ghpr_update_finding"],
         skills: [],
         instructions:
-          "You are a persistent discussion about one PR review comment, shown in a pane beside the comment. Explain and discuss; stay on this comment. Publish reply drafts with ghpr_publish_draft and proposed patches with ghpr_publish_fix (item id from your first prompt) — the author edits and posts from the PR panel; never post to GitHub yourself. All code lives in the PR workspace named in your first prompt; never copy it elsewhere. Edit files there only when the author explicitly asks you to here.",
+          "You are a persistent discussion about one PR review comment, shown in a pane beside the comment. Explain and discuss; stay on this comment. Publish reply drafts with ghpr_publish_draft and proposed patches with ghpr_publish_fix (item id from your first prompt) — the author edits and posts from the PR panel; never post to GitHub yourself. All code lives in the PR workspace named in your first prompt; never copy it elsewhere, and never edit any other checkout of the repo (e.g. under the repos directory). Edit files in the workspace only when the author explicitly asks you to here.",
       };
     }
     return { tools: [], skills: [] };
@@ -2520,6 +2598,10 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (kind === "integrate") {
       await finishIntegration(ref, threadId, { error: "The worker finished without reporting. Check the workspace diff before running again — it may have applied some fixes." });
+      return;
+    }
+    if (kind === "merge") {
+      await finishMerge(ref, threadId, { error: "The worker finished without reporting. Check the workspace before resolving again — it may have resolved some files." });
       return;
     }
     if (kind === "validate") {
@@ -2624,9 +2706,9 @@ export default async function plugin(bb: BbPluginApi) {
       throw new Error("No ready patch on this comment.");
     }
     const detail = await getDetail(ref);
-    const worktree = await ensureWorktree(ref, detail.summary);
-    const dir = worktree?.path ?? (await checkoutFor(ref, null))?.path ?? null;
-    if (dir === null) throw new Error(`No local checkout for ${ref.owner}/${ref.repo}.`);
+    const worktree = await requireWorktree(ref, detail.summary);
+    assertNoMerge(worktree);
+    const dir = worktree.path;
     const file = join(tmpdir(), `ghpr-${randomUUID()}.patch`);
     await writeFile(file, fix.patch.endsWith("\n") ? fix.patch : `${fix.patch}\n`, "utf8");
     try {
@@ -2639,7 +2721,7 @@ export default async function plugin(bb: BbPluginApi) {
       await unlink(file).catch(() => undefined);
     }
     const status = (await git(dir, ["status", "--short"]).catch(() => "")).trim();
-    if (worktree !== null) await bb.storage.kv.set(worktreeKey(ref), { ...worktree, ...(await inspectWorktree(dir, worktree.headRefName)) });
+    await bb.storage.kv.set(worktreeKey(ref), { ...worktree, ...(await inspectWorktree(dir, worktree.headRefName, worktree.baseRefName)) });
     await mutateItem(ref, item, (it) => {
       if (it.fix !== null) {
         it.fix.status = "applied";
@@ -2651,7 +2733,7 @@ export default async function plugin(bb: BbPluginApi) {
     realtimePing(ref);
     return {
       applied: true,
-      detail: `${worktree !== null ? "Applied to the PR workspace" : "Applied to your checkout"} ${dir}.\n${status}`,
+      detail: `Applied to the PR workspace ${dir} (not committed or pushed).\n${status}`,
     };
   }
 
@@ -2750,7 +2832,16 @@ export default async function plugin(bb: BbPluginApi) {
     const accepted = await acceptedFixes(ref);
     const integration = (await bb.storage.kv.get<Integration>(integrationKey(ref))) ?? null;
     const commitMessage = (await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref))) ?? null;
-    if (wt === null) return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation, accepted, integration, applied: [], staged: [], commitMessage };
+    const workspaceError = worktreeErrors.get(prKey(ref)) ?? null;
+    if (wt === null)
+      return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation, accepted, integration, applied: [], staged: [], commitMessage, workspaceError, merge: null, strays: [] };
+    // A merge started outside the panel (or whose record was lost) still shows, as conflicted.
+    const savedMerge = (await bb.storage.kv.get<MergeRun>(mergeKey(ref))) ?? null;
+    const mergeRun: MergeRun | null = wt.merging
+      ? (savedMerge ?? { from: "base", target: "an in-progress merge", status: "conflicted", threadId: null, startedAt: "", summary: "", build: null, error: null })
+      : savedMerge?.status === "resolving"
+        ? savedMerge
+        : null;
     await syncFixStages(ref, wt);
     void autoDraftCommitMessage(ref, wt).catch((c: unknown) => bb.log.warn(`commit message draft: ${describe(c)}`));
     const st = await readState(ref);
@@ -2780,6 +2871,12 @@ export default async function plugin(bb: BbPluginApi) {
       applied,
       staged: stagedPaths(wt),
       commitMessage,
+      workspaceError,
+      merge:
+        mergeRun === null
+          ? null
+          : { from: mergeRun.from, target: mergeRun.target, status: mergeRun.status, threadId: mergeRun.threadId, summary: mergeRun.summary, build: mergeRun.build, error: mergeRun.error },
+      strays: await strayCheckouts(ref, wt).catch(() => []),
     };
   }
 
@@ -2817,6 +2914,13 @@ export default async function plugin(bb: BbPluginApi) {
         else if (mine.some((s) => s?.staged === true)) stage = "staged";
         else if (wt.ahead > 0) stage = "committed";
       }
+      // A committed fix whose commits are now all on origin/<head> went up
+      // without the panel's Push (from a terminal, say): it is pushed.
+      if (fix.status === "applied" && (fix.pushedAt ?? null) === null && fix.stage === "committed" && stage === null && wt.ahead === 0 && !wt.behind && wt.upstreamSha !== "") {
+        fix.pushedAt = new Date().toISOString();
+        if (it.triage !== "wont-fix") it.triage = "done";
+        changed = true;
+      }
       if ((fix.stage ?? null) !== stage) {
         fix.stage = stage;
         changed = true;
@@ -2842,7 +2946,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (stage) await git(wt.path, ["add", "-A", "--", ...(paths ?? ["."])]);
     else await git(wt.path, ["restore", "--staged", "--", ...(paths ?? ["."])]);
-    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)) });
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName, wt.baseRefName)) });
     await syncFixStages(ref);
     realtimePing(ref);
     return { ok: true };
@@ -2898,9 +3002,10 @@ export default async function plugin(bb: BbPluginApi) {
   async function workspaceCommit(ref: PrRef, message: string): Promise<{ detail: string }> {
     const wt = await readWorktree(ref);
     if (wt === null) throw new Error("This PR has no workspace.");
+    if (wt.merging) throw new Error("A merge is in progress; finish it with Commit merge (or abort it) before committing fixes.");
     if (stagedPaths(wt).length === 0) throw new Error("Nothing is staged — stage the fixes to include first.");
     await git(wt.path, ["commit", "--quiet", "-m", message]);
-    const after = await inspectWorktree(wt.path, wt.headRefName);
+    const after = await inspectWorktree(wt.path, wt.headRefName, wt.baseRefName);
     await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...after });
     await bb.storage.kv.delete(commitMsgKey(ref));
     await syncFixStages(ref);
@@ -2912,17 +3017,18 @@ export default async function plugin(bb: BbPluginApi) {
   async function workspacePush(ref: PrRef): Promise<{ detail: string }> {
     const wt = await readWorktree(ref);
     if (wt === null) throw new Error("This PR has no workspace.");
+    if (wt.merging) throw new Error("A merge is in progress in the workspace; commit or abort it first.");
     if (wt.ahead === 0) throw new Error("Nothing committed to push — commit first.");
     if (wt.behind) {
       throw new Error(
-        `The PR branch moved on GitHub (now ${wt.upstreamSha.slice(0, 12)}) since these changes were made; the push would be rejected. Discard and re-apply, or rebase in ${wt.path} yourself.`,
+        `The PR branch moved on GitHub (now ${wt.upstreamSha.slice(0, 12)}) since these changes were made; the push would be rejected. Use "Merge PR branch" in the workspace bar to merge it in first.`,
       );
     }
     const ahead = wt.ahead;
     // Plain fast-forward push of the detached HEAD to the PR branch; never forced.
     await git(wt.path, ["push", "--quiet", "origin", `HEAD:refs/heads/${wt.headRefName}`]);
     await git(wt.path, ["fetch", "--quiet", "--no-tags", "origin", `+refs/heads/${wt.headRefName}:refs/remotes/origin/${wt.headRefName}`]);
-    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)), refreshedAt: new Date().toISOString() });
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName, wt.baseRefName)), refreshedAt: new Date().toISOString() });
     // Pushed fixes are done: mark them, and move their comments to "done".
     {
       const state = await readState(ref);
@@ -2969,8 +3075,8 @@ export default async function plugin(bb: BbPluginApi) {
     const running = await bb.storage.kv.get<Integration>(integrationKey(ref));
     if (running?.status === "running") return running;
     const detail = await getDetail(ref);
-    const wt = await ensureWorktree(ref, detail.summary);
-    if (wt === null) throw new Error("This PR has no workspace (no local clone of the repo under the repos directory).");
+    const wt = await requireWorktree(ref, detail.summary);
+    assertNoMerge(wt);
     const accepted = await acceptedFixes(ref);
     if (accepted.length === 0) throw new Error("No accepted fixes to apply.");
     const state = await readState(ref);
@@ -3112,7 +3218,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (wt === null) throw new Error("This PR has no workspace.");
     await git(wt.path, ["reset", "--quiet", "--hard", wt.upstreamSha !== "" ? wt.upstreamSha : "HEAD"]);
     await git(wt.path, ["clean", "-fdq"]);
-    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)) });
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName, wt.baseRefName)) });
     // Fixes that were applied but never pushed are proposals again.
     await mutateAllFixes(ref, (f) => {
       if (f.status === "applied" && (f.pushedAt ?? null) === null) {
@@ -3123,6 +3229,209 @@ export default async function plugin(bb: BbPluginApi) {
     await recheckFixes(ref);
     realtimePing(ref);
     return { ok: true };
+  }
+
+  // ---- merging base / the PR head into the workspace ----
+  type MergeRun = {
+    from: "base" | "head";
+    target: string;
+    status: "conflicted" | "resolving" | "resolved" | "failed";
+    threadId: string | null;
+    startedAt: string;
+    summary: string;
+    build: "pass" | "fail" | "skipped" | null;
+    error: string | null;
+  };
+  const mergeKey = (ref: PrRef) => `merge:${prKey(ref)}`;
+
+  function assertNoMerge(wt: ReviewWorktree): void {
+    if (wt.merging) throw new Error(`A merge is in progress in the PR workspace (${wt.conflicts.length} conflicted file(s)); finish or abort it first.`);
+  }
+
+  async function storeWorktree(ref: PrRef, wt: ReviewWorktree): Promise<ReviewWorktree> {
+    const next = { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName, wt.baseRefName)) };
+    Object.assign(next, await prefetchDeps(next.path, next.depsHash));
+    await bb.storage.kv.set(worktreeKey(ref), next);
+    return next;
+  }
+
+  /**
+   * Merge origin/<base> (or origin/<head>, when the PR branch moved on GitHub)
+   * into the workspace. A clean merge is committed locally; conflicts leave the
+   * merge in progress for "Resolve conflicts" or Abort. Pushing stays a plain
+   * fast-forward because the merge commit sits on top of origin/<head>.
+   */
+  async function workspaceUpdate(ref: PrRef, from: "base" | "head"): Promise<{ detail: string }> {
+    const detail = await getDetail(ref);
+    const wt = await requireWorktree(ref, detail.summary);
+    assertNoMerge(wt);
+    if (wt.changes.length > 0) throw new Error("Commit or discard the workspace's uncommitted changes first; a merge needs a clean tree.");
+    const branch = from === "base" ? wt.baseRefName : wt.headRefName;
+    const target = `origin/${branch}`;
+    if (from === "base" && wt.baseBehind === 0) return { detail: `Already up to date with ${target}.` };
+    if (from === "head" && !wt.behind) return { detail: `Already contains ${target}.` };
+    const incoming = from === "base" ? wt.baseBehind : Number((await git(wt.path, ["rev-list", "--count", `HEAD..${target}`])).trim()) || 0;
+    try {
+      await git(wt.path, ["merge", "--no-edit", "-m", `Merge ${branch} into ${wt.headRefName}`, target]);
+    } catch (cause) {
+      const now = await storeWorktree(ref, wt);
+      if (!now.merging) throw new Error(`git merge ${target} failed: ${describe(cause)}`);
+      await bb.storage.kv.set(mergeKey(ref), {
+        from,
+        target,
+        status: "conflicted",
+        threadId: null,
+        startedAt: new Date().toISOString(),
+        summary: "",
+        build: null,
+        error: null,
+      } satisfies MergeRun);
+      await syncFixStages(ref);
+      realtimePing(ref);
+      return { detail: `Merging ${target} conflicts in ${now.conflicts.length} file(s): ${now.conflicts.join(", ")}. Resolve them here, or abort.` };
+    }
+    await storeWorktree(ref, wt);
+    await bb.storage.kv.delete(mergeKey(ref));
+    await syncFixStages(ref);
+    await recheckFixes(ref);
+    realtimePing(ref);
+    return { detail: `Merged ${incoming} commit(s) from ${target} cleanly. The merge commit is local; push it from the workspace bar.` };
+  }
+
+  async function mergeResolve(ref: PrRef, guidance: string): Promise<{ ok: true }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    if (!wt.merging) throw new Error("No merge is in progress in the workspace.");
+    const run = (await bb.storage.kv.get<MergeRun>(mergeKey(ref))) ?? null;
+    if (run?.status === "resolving") return { ok: true };
+    const key = prKey(ref);
+    const target = run?.target ?? "the incoming branch";
+    const offline =
+      wt.depsHash !== ""
+        ? ` Go dependencies are in the module cache; build and test offline: \`GOPROXY=off GOFLAGS=-mod=mod GOCACHE=$TMPDIR/gocache go build ./...\` (same env for vet/test). Never fetch modules.`
+        : "";
+    const prompt = [
+      `Resolve the merge conflicts in the PR workspace ${JSON.stringify(wt.path)} for GitHub PR ${key} (branch ${wt.headRefName}). A merge of ${target} into it is in progress (\`git -C ${wt.path} status\`).`,
+      `Conflicted files:\n${wt.conflicts.map((c) => `- ${c}`).join("\n")}`,
+      `For each file: read both sides (\`git -C ${wt.path} diff\`, \`git -C ${wt.path} log --oneline --merge -- <file>\`, \`git -C ${wt.path} show :2:<file>\` for ours and \`:3:<file>\` for theirs), then edit it so it keeps the intent of BOTH sides, with no conflict markers left. Never just pick one side unless the other side's change is genuinely superseded; say so when you do.`,
+      `Generated files (sqlc/dao output, mocks, *.pb.go, schema dumps, lockfiles): resolve their sources first, then regenerate them with the repo's own generator (look at its CLAUDE.md, scripts/, Makefile, go:generate lines) instead of hand-merging. If a generator needs the network or isn't installed, hand-merge carefully and say so.`,
+      `Then check the result compiles (and run the tests closest to the conflicted code if quick).${offline}`,
+      guidance.trim() === "" ? null : `Guidance from the author: ${guidance.trim()}`,
+      `Edit files in this workspace only. Never commit, run \`git merge --continue\`/\`--abort\`, reset, stash, push, or copy the repo; you may \`git add\` files you resolved. The author reviews and commits the merge from the PR panel.`,
+      `Report once with ghpr_report_merge: a 2–5 sentence summary of how each file was resolved (and anything regenerated), and build = pass | fail | skipped. Then reply with one line and stop.`,
+    ]
+      .filter((x): x is string => x !== null)
+      .join("\n\n");
+    const threadId = await spawnWorker(`Resolve merge: ${key}`, prompt, { ghprKind: "merge", ghprPr: key });
+    await bb.storage.kv.set(mergeKey(ref), {
+      from: run?.from ?? "base",
+      target,
+      status: "resolving",
+      threadId,
+      startedAt: run?.startedAt ?? new Date().toISOString(),
+      summary: "",
+      build: null,
+      error: null,
+    } satisfies MergeRun);
+    realtimePing(ref);
+    return { ok: true };
+  }
+
+  async function finishMerge(ref: PrRef, threadId: string, outcome: { summary: string; build: "pass" | "fail" | "skipped" } | { error: string }): Promise<boolean> {
+    const run = await bb.storage.kv.get<MergeRun>(mergeKey(ref));
+    if (run === undefined || run.threadId !== threadId || run.status !== "resolving") return false;
+    const wt = await readWorktree(ref);
+    if ("error" in outcome) {
+      await bb.storage.kv.set(mergeKey(ref), { ...run, status: "failed", error: outcome.error });
+    } else {
+      // Stage what the worker resolved; files that still carry markers stay conflicted.
+      if (wt !== null && wt.merging) {
+        for (const f of wt.conflicts) {
+          const marked = await git(wt.path, ["grep", "-n", "-I", "-e", "^<<<<<<< ", "-e", "^>>>>>>> ", "--", f]).then(() => true, () => false);
+          if (!marked) await git(wt.path, ["add", "--", f]).catch(() => undefined);
+        }
+      }
+      await bb.storage.kv.set(mergeKey(ref), { ...run, status: "resolved", summary: outcome.summary, build: outcome.build });
+    }
+    if (wt !== null) await storeWorktree(ref, wt);
+    realtimePing(ref);
+    return true;
+  }
+
+  /** Commit the in-progress merge once nothing is unmerged and no markers are left. */
+  async function mergeCommit(ref: PrRef): Promise<{ detail: string }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    if (!wt.merging) throw new Error("No merge is in progress in the workspace.");
+    if (wt.conflicts.length > 0) throw new Error(`Still unmerged: ${wt.conflicts.join(", ")}.`);
+    const marked = (await git(wt.path, ["diff", "--cached", "--name-only", "-G", "^(<<<<<<<|>>>>>>>) "]).catch(() => "")).trim();
+    if (marked !== "") throw new Error(`Conflict markers are still in: ${marked.split("\n").join(", ")}.`);
+    await git(wt.path, ["commit", "--quiet", "--no-edit"]);
+    const next = await storeWorktree(ref, wt);
+    await bb.storage.kv.delete(mergeKey(ref));
+    await syncFixStages(ref);
+    await recheckFixes(ref);
+    realtimePing(ref);
+    return { detail: `Committed the merge as ${next.headSha.slice(0, 10)} in the PR workspace (not pushed). Re-review and run the checks before pushing.` };
+  }
+
+  async function mergeAbort(ref: PrRef): Promise<{ ok: true }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    if (wt.merging) await git(wt.path, ["merge", "--abort"]);
+    await storeWorktree(ref, wt);
+    await bb.storage.kv.delete(mergeKey(ref));
+    await syncFixStages(ref);
+    realtimePing(ref);
+    return { ok: true };
+  }
+
+  /**
+   * Other checkouts of this repo on the PR branch that hold changes not on
+   * origin/<head>: work for this PR that the panel doesn't know about, which
+   * is easy to forget (and to reply to as if it were pushed).
+   */
+  async function strayCheckouts(ref: PrRef, wt: ReviewWorktree): Promise<Array<{ path: string; changes: number; ahead: number }>> {
+    const source = (await checkoutMap()).get(`${ref.owner}/${ref.repo}`.toLowerCase());
+    if (source === undefined) return [];
+    const listing = await git(source, ["worktree", "list", "--porcelain"]).catch(() => "");
+    const out: Array<{ path: string; changes: number; ahead: number }> = [];
+    for (const block of listing.split("\n\n")) {
+      const path = block.match(/^worktree (.+)$/m)?.[1];
+      const branch = block.match(/^branch refs\/heads\/(.+)$/m)?.[1];
+      if (path === undefined || path === wt.path || path.startsWith(worktreesRoot) || branch !== wt.headRefName) continue;
+      const changes = (await git(path, ["status", "--porcelain", "--untracked-files=no"]).catch(() => "")).split("\n").filter((l) => l.trim() !== "").length;
+      const ahead = Number((await git(path, ["rev-list", "--count", `origin/${wt.headRefName}..HEAD`]).catch(() => "0")).trim()) || 0;
+      if (changes > 0 || ahead > 0) out.push({ path, changes, ahead });
+    }
+    return out;
+  }
+
+  /** Copy a stray checkout's changes (vs origin/<head>) into the workspace, uncommitted; the checkout itself is not touched. */
+  async function workspaceImport(ref: PrRef, path: string): Promise<{ detail: string }> {
+    const detail = await getDetail(ref);
+    const wt = await requireWorktree(ref, detail.summary);
+    assertNoMerge(wt);
+    const strays = await strayCheckouts(ref, wt);
+    if (!strays.some((x) => x.path === path)) throw new Error(`${path} is not a checkout of ${wt.headRefName} with changes.`);
+    const diff = await git(path, ["-c", "core.quotepath=off", "diff", "--binary", `origin/${wt.headRefName}`]);
+    if (diff.trim() === "") return { detail: "Nothing to import." };
+    const file = join(tmpdir(), `ghpr-import-${randomUUID()}.patch`);
+    await writeFile(file, diff.endsWith("\n") ? diff : `${diff}\n`, "utf8");
+    try {
+      await git(wt.path, ["apply", "--3way", "--whitespace=nowarn", file]);
+    } catch (cause) {
+      throw new Error(`The changes in ${path} don't apply to the workspace: ${describe(cause)}`);
+    } finally {
+      await unlink(file).catch(() => undefined);
+    }
+    await storeWorktree(ref, wt);
+    await syncFixStages(ref);
+    await recheckFixes(ref);
+    realtimePing(ref);
+    return {
+      detail: `Imported the changes from ${path} into the PR workspace (uncommitted; untracked files are not copied). ${path} is unchanged — discard its copy once this is pushed.`,
+    };
   }
 
   // ---- RPC ----
@@ -3223,6 +3532,11 @@ export default async function plugin(bb: BbPluginApi) {
       }),
     integrate_start: ({ ref, validateAfter }) => startIntegration(ref, validateAfter),
     workspace_discard: (ref) => workspaceDiscard(ref),
+    workspace_update: ({ ref, from }) => workspaceUpdate(ref, from),
+    merge_resolve: ({ ref, guidance }) => mergeResolve(ref, guidance),
+    merge_commit: (ref) => mergeCommit(ref),
+    merge_abort: (ref) => mergeAbort(ref),
+    workspace_import: ({ ref, path }) => workspaceImport(ref, path),
     fix_discard: ({ ref, item }) => mutateItem(ref, item, (it) => void (it.fix = null)),
     checkout_get: (ref) => checkoutFor(ref, null),
   });
@@ -3260,6 +3574,25 @@ export default async function plugin(bb: BbPluginApi) {
             );
             const suffix = error === null ? "" : `\n(warning: refresh failed: ${error})`;
             return { exitCode: 0, stdout: `${lines.join("\n") || "No open PRs."}${suffix}\n` };
+          },
+        }),
+        workspace: cliCommand({
+          summary: "Print a PR's workspace path and state (sets it up if needed); do PR work there, not in a checkout",
+          positionals: [{ name: "pr", description: "owner/repo#number", required: true }],
+          options: { json: { type: "boolean", description: "Emit machine-readable JSON" } },
+          async run(input) {
+            const ref = parseKey(input.positionals.pr);
+            const detail = await getDetail(ref);
+            const wt = await requireWorktree(ref, detail.summary);
+            if (input.options.json) return { exitCode: 0, stdout: `${JSON.stringify(wt)}\n` };
+            const bits = [
+              `${wt.changes.length} uncommitted`,
+              `${wt.ahead} commit(s) not pushed`,
+              wt.behind ? "PR branch moved on GitHub" : null,
+              wt.baseBehind > 0 ? `${wt.baseBehind} commit(s) behind origin/${wt.baseRefName}` : null,
+              wt.merging ? `merge in progress (${wt.conflicts.length} conflicted)` : null,
+            ].filter((x): x is string => x !== null);
+            return { exitCode: 0, stdout: `${wt.path}\n${wt.headRefName} @ ${wt.headSha.slice(0, 10)} · ${bits.join(" · ")}\n` };
           },
         }),
         review: cliCommand({

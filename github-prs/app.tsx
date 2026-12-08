@@ -888,13 +888,13 @@ function FixPanel({
         {fix.status === "pending" && <Spinner label="Generating a fix — reading the code and checking the patch applies…" />}
         {fix.status === "ready" &&
           (accepted ? (
-            <Chip tone="good">accepted</Chip>
+            <Chip tone="good">accepted — not applied yet</Chip>
           ) : conflict === null ? (
-            <Chip tone="accent">proposed — review & accept</Chip>
+            <Chip tone="accent">proposed — not applied</Chip>
           ) : (
             <Chip tone="warn">conflicts with workspace</Chip>
           ))}
-        {fix.status === "applied" && <StageChip stage={(fix.pushedAt ?? null) !== null ? "pushed" : (fix.stage ?? "unstaged")} />}
+        {fix.status === "applied" && <StageChip stage={fixStage(fix)} />}
         {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
       </div>
       {fix.error !== null && <p className="text-xs text-destructive">{fix.error}</p>}
@@ -1181,7 +1181,7 @@ function ItemWorkbench({
             </button>
             {fix.status === "pending" && <Spinner label="working…" />}
             {fix.status === "ready" && !fixOpen && <Chip tone="accent">ready</Chip>}
-            {fix.status === "applied" && <StageChip stage={(fix.pushedAt ?? null) !== null ? "pushed" : (fix.stage ?? "unstaged")} />}
+            {fix.status === "applied" && <StageChip stage={fixStage(fix)} />}
             {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
             <div className="flex-1" />
             {onDiscuss !== undefined && fix.status !== "pending" && (
@@ -2060,6 +2060,17 @@ function WorkspaceBar({
     applied: Array<{ item: string; title: string; stage: "unstaged" | "staged" | "committed" | null; files: string[]; sharesWith: string[] }>;
     staged: string[];
     commitMessage: { status: "running" | "ready" | "failed"; message: string; threadId: string | null } | null;
+    workspaceError: string | null;
+    merge: {
+      from: "base" | "head";
+      target: string;
+      status: "conflicted" | "resolving" | "resolved" | "failed";
+      threadId: string | null;
+      summary: string;
+      build: "pass" | "fail" | "skipped" | null;
+      error: string | null;
+    } | null;
+    strays: Array<{ path: string; changes: number; ahead: number }>;
   };
   const [data, setData] = useState<Data | null>(null);
   const key = prKey(refObj);
@@ -2067,7 +2078,8 @@ function WorkspaceBar({
   const [view, setView] = useState<"uncommitted" | "unpushed">("uncommitted");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
-  const [confirm, setConfirm] = useState<"discard" | "push" | null>(null);
+  const [confirm, setConfirm] = useState<"discard" | "push" | "abort" | null>(null);
+  const [mergeGuidance, setMergeGuidance] = useState("");
   const [done, setDone] = useState<string | null>(null);
   const [validateAfter, setValidateAfter] = useRemembered<boolean>("ghpr:integrate:validateAfter", true);
   const load = useCallback(() => {
@@ -2087,6 +2099,13 @@ function WorkspaceBar({
   }, [drafted]);
   const ws = data?.workspace ?? null;
   if (ws === null) {
+    if ((data?.workspaceError ?? null) !== null) {
+      return (
+        <p className="mt-1 text-[11px] text-yellow-600 dark:text-yellow-400">
+          PR workspace couldn't be set up: {data?.workspaceError} Fixes are only ever applied in the PR workspace, never in your checkouts.
+        </p>
+      );
+    }
     return hasCheckout ? (
       <p className="mt-1 text-[11px] text-muted-foreground">PR workspace: set up on the first review, discussion, or fix.</p>
     ) : (
@@ -2097,7 +2116,9 @@ function WorkspaceBar({
   const accepted = data?.accepted ?? [];
   const integration = data?.integration ?? null;
   const integrating = integration?.status === "running";
-  const pending = files > 0 || ws.ahead > 0 || accepted.length > 0 || integrating;
+  const merge = data?.merge ?? null;
+  const strays = data?.strays ?? [];
+  const pending = files > 0 || ws.ahead > 0 || accepted.length > 0 || integrating || ws.merging;
   const validation = data?.validation ?? { review: null, tests: null };
   const fresh = (r: ValidationRun | null) => r !== null && r.status === "done" && r.fingerprint === data?.fingerprint;
   const act = (label: string, work: () => Promise<unknown>) => {
@@ -2134,7 +2155,8 @@ function WorkspaceBar({
           <>
             {integrating && <Chip tone="accent">applying fixes…</Chip>}
             {accepted.length > 0 && !integrating && <Chip tone="good">{accepted.length} accepted, not applied</Chip>}
-            {files > 0 && <Chip tone="accent">{files} file{files === 1 ? "" : "s"} uncommitted</Chip>}
+            {ws.merging && <Chip tone="warn">merge in progress{ws.conflicts.length > 0 ? ` · ${ws.conflicts.length} conflicted` : ""}</Chip>}
+            {files > 0 && !ws.merging && <Chip tone="accent">{files} file{files === 1 ? "" : "s"} uncommitted</Chip>}
             {ws.ahead > 0 && <Chip tone="accent">{ws.ahead} commit{ws.ahead === 1 ? "" : "s"} not pushed</Chip>}
             <ValidationChip label="re-review" run={validation.review} fresh={fresh(validation.review)} />
             <ValidationChip label="checks" run={validation.tests} fresh={fresh(validation.tests)} />
@@ -2142,20 +2164,127 @@ function WorkspaceBar({
         ) : (
           <span className="text-muted-foreground">in sync with the PR — every discussion and fix reads this copy</span>
         )}
+        {ws.baseBehind > 0 && !ws.merging && <Chip tone="warn">{ws.baseBehind} behind {ws.baseRefName}</Chip>}
+        {strays.length > 0 && <Chip tone="warn">changes in {strays.length} other checkout{strays.length === 1 ? "" : "s"}</Chip>}
         {compact && onOpen !== undefined && (
           <Button variant={pending ? "default" : "outline"} size="sm" className="h-6 text-[11px]" onClick={onOpen}>
             {pending ? "Stage, validate & push" : "Open workspace"} <Icon name="ChevronRight" className="size-3" />
           </Button>
         )}
       </div>
-      {ws.behind && (
-        <p className="mt-1 text-yellow-600 dark:text-yellow-400">
-          The PR branch moved on GitHub ({ws.upstreamSha.slice(0, 10)}) after these changes were made. Pushing would be rejected — discard and re-apply the fixes on the new head.
-        </p>
+      {ws.behind && !ws.merging && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-yellow-600 dark:text-yellow-400">
+          <span>
+            The PR branch moved on GitHub ({ws.upstreamSha.slice(0, 10)}) after these changes were made, so a push would be rejected. Merge it into the
+            workspace first{files > 0 ? " (commit or discard the uncommitted changes before merging)" : ""}.
+          </span>
+          <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null || files > 0} onClick={() => act("update", () => rpc.call("workspace_update", { ref: refObj, from: "head" }).then((r) => setDone(r.detail)))}>
+            {busy === "update" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="GitMerge" className="size-3.5" />}
+            Merge PR branch
+          </Button>
+        </div>
+      )}
+      {ws.baseBehind > 0 && !ws.merging && open && (
+        <div className="mt-1 flex flex-wrap items-center gap-2 text-muted-foreground">
+          <span>
+            {ws.baseRefName} has {ws.baseBehind} commit{ws.baseBehind === 1 ? "" : "s"} this PR doesn't. Merging them in here (then committing and pushing) clears GitHub's
+            conflicts; conflicts are resolved in the workspace.{files > 0 ? " Commit or discard the uncommitted changes first." : ""}
+          </span>
+          <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null || files > 0} onClick={() => act("update", () => rpc.call("workspace_update", { ref: refObj, from: "base" }).then((r) => setDone(r.detail)))}>
+            {busy === "update" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="GitMerge" className="size-3.5" />}
+            Update from {ws.baseRefName}
+          </Button>
+        </div>
+      )}
+      {strays.length > 0 && (
+        <div className="mt-1 space-y-1 rounded-md border border-yellow-500/50 bg-yellow-500/10 px-2 py-1.5">
+          <p className="text-yellow-700 dark:text-yellow-300">
+            Other checkouts on <span className="font-mono">{ws.headRefName}</span> hold changes this PR doesn't have. They aren't part of the workspace, so they won't be
+            pushed from here. Import them (the checkout is left as is), or push or discard them there.
+          </p>
+          {strays.map((x) => (
+            <div key={x.path} className="flex items-center gap-2">
+              <span className="min-w-0 flex-1 truncate font-mono" title={x.path}>
+                {x.path}
+              </span>
+              <span className="shrink-0 text-muted-foreground">
+                {x.changes > 0 ? `${x.changes} uncommitted` : ""}
+                {x.changes > 0 && x.ahead > 0 ? " · " : ""}
+                {x.ahead > 0 ? `${x.ahead} unpushed commit${x.ahead === 1 ? "" : "s"}` : ""}
+              </span>
+              <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null || ws.merging} onClick={() => act("import", () => rpc.call("workspace_import", { ref: refObj, path: x.path }).then((r) => setDone(r.detail)))}>
+                Import into workspace
+              </Button>
+            </div>
+          ))}
+        </div>
       )}
       {done !== null && <p className="mt-1 text-green-600 dark:text-green-400">{done}</p>}
       {open && (
         <div className="mt-3 space-y-4">
+          {ws.merging && (
+            <section className="space-y-2 rounded-md border border-yellow-500/50 bg-yellow-500/5 p-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Merge in progress · {merge?.target ?? "merge"}</div>
+              {ws.conflicts.length > 0 ? (
+                <div>
+                  <p>{ws.conflicts.length} file{ws.conflicts.length === 1 ? "" : "s"} still conflicted:</p>
+                  <ul className="ml-4 list-disc font-mono">
+                    {ws.conflicts.map((c) => (
+                      <li key={c}>{c}</li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p className="text-green-600 dark:text-green-400">No conflicts left. Review the merge result below, then commit it.</p>
+              )}
+              {merge?.status === "resolving" && <Spinner label="Claude is resolving the conflicts in the workspace…" />}
+              {merge?.status === "failed" && <p className="text-destructive">{merge.error}</p>}
+              {merge?.status === "resolved" && (
+                <div className="space-y-1">
+                  <Markdown content={merge.summary} className="text-xs" />
+                  {merge.build !== null && <Chip tone={merge.build === "pass" ? "good" : merge.build === "fail" ? "bad" : "warn"}>build: {merge.build}</Chip>}
+                </div>
+              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {ws.conflicts.length > 0 && merge?.status !== "resolving" && (
+                  <>
+                    <input
+                      value={mergeGuidance}
+                      onChange={(e) => setMergeGuidance(e.target.value)}
+                      placeholder="Optional guidance for resolving"
+                      className="h-6 min-w-0 flex-1 rounded-md border border-border bg-background px-2 text-[11px] outline-none focus:border-primary/50"
+                    />
+                    <Button size="sm" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("resolve", () => rpc.call("merge_resolve", { ref: refObj, guidance: mergeGuidance }))}>
+                      <Icon name="Bot" className="size-3.5" />
+                      Resolve conflicts with Claude
+                    </Button>
+                  </>
+                )}
+                {ws.conflicts.length === 0 && (
+                  <Button size="sm" className="h-6 text-[11px]" disabled={busy !== null || merge?.status === "resolving"} onClick={() => act("mergecommit", () => rpc.call("merge_commit", refObj).then((r) => setDone(r.detail)))}>
+                    {busy === "mergecommit" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Check" className="size-3.5" />}
+                    Commit merge
+                  </Button>
+                )}
+                {confirm === "abort" ? (
+                  <>
+                    <span className="text-destructive">Abort the merge and drop its resolutions?</span>
+                    <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("abort", () => rpc.call("merge_abort", refObj).then(() => setConfirm(null)))}>
+                      Yes, abort
+                    </Button>
+                    <Button size="sm" variant="ghost" className="h-6 text-[11px]" onClick={() => setConfirm(null)}>
+                      Cancel
+                    </Button>
+                  </>
+                ) : (
+                  <Button size="sm" variant="ghost" className="h-6 text-[11px] text-muted-foreground" disabled={busy !== null || merge?.status === "resolving"} onClick={() => setConfirm("abort")}>
+                    Abort merge
+                  </Button>
+                )}
+              </div>
+              <p className="text-muted-foreground">You can also edit the conflicted files in {ws.path} yourself; the panel picks up what you resolve.</p>
+            </section>
+          )}
           {/* 0. accepted fixes */}
           {(accepted.length > 0 || integration !== null) && (
             <section className="space-y-2">
@@ -2211,7 +2340,7 @@ function WorkspaceBar({
                     </Button>
                   </div>
                   {data?.applied.map((a) => {
-                    const stage = a.stage ?? "unstaged";
+                    const stage = a.stage ?? "missing";
                     return (
                       <div key={a.item} className="flex items-center gap-2">
                         <StageChip stage={stage} />
@@ -2300,7 +2429,7 @@ function WorkspaceBar({
           </section>
 
           {/* 3. commit */}
-          {files > 0 && (
+          {files > 0 && !ws.merging && (
             <section className="space-y-2">
               <div className="flex items-center gap-2">
                 <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">3 · Commit</span>
@@ -2480,14 +2609,24 @@ function IntegrationResult({ run }: { run: Integration }) {
   );
 }
 
-function StageChip({ stage }: { stage: "unstaged" | "staged" | "committed" | "pushed" }) {
+type FixStage = "unstaged" | "staged" | "committed" | "pushed" | "missing";
+/** Where an applied fix's change is: in the workspace only (and how far), on the PR branch, or gone. */
+function StageChip({ stage }: { stage: FixStage }) {
   const look = {
-    unstaged: { tone: "warn", text: "◔ changed" },
-    staged: { tone: "accent", text: "◑ staged" },
-    committed: { tone: "accent", text: "◕ committed" },
-    pushed: { tone: "good", text: "✓ pushed" },
+    unstaged: { tone: "warn", text: "◔ applied locally · not staged", title: "Changed in the PR workspace only — not committed or pushed" },
+    staged: { tone: "accent", text: "◑ applied locally · staged", title: "Staged in the PR workspace — not committed or pushed" },
+    committed: { tone: "accent", text: "◕ committed locally · not pushed", title: "Committed in the PR workspace — not on GitHub yet" },
+    pushed: { tone: "good", text: "✓ pushed to the PR", title: "On the PR branch on GitHub" },
+    missing: { tone: "warn", text: "⚠ not in the workspace", title: "Marked applied, but its change is no longer in the PR workspace and was never pushed" },
   } as const;
-  return <Chip tone={look[stage].tone}>{look[stage].text}</Chip>;
+  return (
+    <span title={look[stage].title}>
+      <Chip tone={look[stage].tone}>{look[stage].text}</Chip>
+    </span>
+  );
+}
+function fixStage(fix: { pushedAt?: string | null; stage?: "unstaged" | "staged" | "committed" | null }): FixStage {
+  return (fix.pushedAt ?? null) !== null ? "pushed" : (fix.stage ?? "missing");
 }
 
 function ValidationChip({ label, run, fresh }: { label: string; run: ValidationRun | null; fresh: boolean }) {
@@ -3397,40 +3536,54 @@ function sortComments(entries: CommentEntry[]): CommentEntry[] {
     );
 }
 
-type CommentGroup = "todo" | "progress" | "addressed" | "skipped";
+type CommentGroup = "todo" | "proposed" | "local" | "pushed" | "answered" | "skipped";
 const COMMENT_GROUPS: Array<[CommentGroup, string]> = [
-  ["todo", "To do"],
-  ["progress", "In progress"],
-  ["addressed", "Addressed"],
+  ["todo", "Not addressed"],
+  ["proposed", "Fix proposed — not applied"],
+  ["local", "Applied locally — not pushed"],
+  ["pushed", "Fixed & pushed"],
+  ["answered", "Answered, no code change"],
   ["skipped", "Won't fix"],
 ];
 /**
- * Where a comment on your PR stands, from triage, its fix, your reply, and
- * GitHub's resolved flag — the counterpart of a finding's open/posted/dismissed.
+ * Where a comment on your PR stands. Grouped by where its code change is —
+ * none, proposed, applied in the PR workspace but not pushed, or pushed to the
+ * PR branch — because a reply alone doesn't put a fix on the PR. A reply is
+ * shown alongside; replying to a comment whose fix isn't pushed is flagged.
  */
 function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; text: string; tone: "muted" | "good" | "warn" | "accent" } {
   const st = e.state;
   const fix = st.fix;
   const replied = st.postedAt !== null && st.postedAt !== undefined;
-  if (st.triage === "wont-fix") return { group: "skipped", glyph: "⊘", text: replied ? "won't fix · replied" : "won't fix", tone: "muted" };
-  if (fix !== null && (fix.pushedAt ?? null) !== null) return { group: "addressed", glyph: "✓", text: replied ? "fixed · replied" : "fixed & pushed", tone: "good" };
-  if (st.triage === "done") return { group: "addressed", glyph: "✓", text: replied ? "done · replied" : "done", tone: "good" };
-  // A code change that isn't on the PR yet keeps the comment in progress, replied or not.
   const and = replied ? " · replied" : "";
+  if (st.triage === "wont-fix") return { group: "skipped", glyph: "⊘", text: `won't fix${and}`, tone: "muted" };
+  if (fix !== null && (fix.pushedAt ?? null) !== null) return { group: "pushed", glyph: "✓", text: `pushed to the PR${and}`, tone: "good" };
   if (fix !== null && fix.status === "applied") {
-    const stage = fix.stage ?? "unstaged";
-    if (stage === "committed") return { group: "progress", glyph: "◕", text: `committed — not pushed${and}`, tone: "accent" };
-    if (stage === "staged") return { group: "progress", glyph: "◑", text: `staged — not committed${and}`, tone: "accent" };
-    return { group: "progress", glyph: "◔", text: `changed locally — not staged${and}`, tone: "warn" };
+    const stage = fix.stage ?? null;
+    // A reply before the push tells the reviewer it's fixed when the PR doesn't have it yet.
+    const tone = replied ? "warn" : "accent";
+    const warn = replied ? " · replied before pushing" : "";
+    if (stage === "committed") return { group: "local", glyph: "◕", text: `committed locally — not pushed${warn}`, tone };
+    if (stage === "staged") return { group: "local", glyph: "◑", text: `applied locally, staged — not committed or pushed${warn}`, tone };
+    if (stage === "unstaged") return { group: "local", glyph: "◔", text: `applied locally — not staged, committed or pushed${warn}`, tone: "warn" };
+    return { group: "todo", glyph: "⚠", text: `applied fix is no longer in the PR workspace${and}`, tone: "warn" };
   }
-  if (fix !== null && fix.status === "ready" && (fix.acceptedAt ?? null) !== null) return { group: "progress", glyph: "◑", text: `fix accepted — waiting to apply${and}`, tone: "good" };
-  if (fix !== null && fix.status === "ready" && (fix.conflict ?? null) !== null) return { group: "progress", glyph: "⚠", text: `fix conflicts — rebuild${and}`, tone: "warn" };
-  if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: `fix proposed — review & accept${and}`, tone: "accent" };
-  if (fix !== null && fix.status === "pending") return { group: "progress", glyph: "◐", text: `fix in progress${and}`, tone: "accent" };
-  if (e.resolved) return { group: "addressed", glyph: "✓", text: replied ? "resolved · replied" : "resolved", tone: "good" };
-  // No code change in play: a reply (an answer or a push-back) addresses it.
-  if (replied) return { group: "addressed", glyph: "↩", text: "replied", tone: "good" };
-  if (st.draft !== null && st.draft.trim() !== "") return { group: "progress", glyph: "◐", text: "reply drafted", tone: "accent" };
+  if (fix !== null && fix.status === "ready" && (fix.acceptedAt ?? null) !== null) return { group: "proposed", glyph: "◐", text: `fix accepted — not applied yet${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "ready" && (fix.conflict ?? null) !== null) return { group: "proposed", glyph: "⚠", text: `fix conflicts with the workspace — rebuild${and}`, tone: "warn" };
+  if (fix !== null && fix.status === "ready") return { group: "proposed", glyph: "◐", text: `fix proposed — review & accept${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "pending") return { group: "proposed", glyph: "◐", text: `fix being generated${and}`, tone: "accent" };
+  if (st.triage === "done") return { group: "answered", glyph: "✓", text: `marked done — no fix applied here${and}`, tone: "good" };
+  if (e.resolved) return { group: "answered", glyph: "✓", text: `resolved on GitHub${and}`, tone: "good" };
+  if (replied) {
+    // A question answered, or a push-back, needs no code. Otherwise the reply
+    // likely says it was fixed while nothing was applied or pushed from here.
+    const noCodeNeeded = st.assessment?.verdict === "disagree" || st.assessment?.severity === "question";
+    return noCodeNeeded
+      ? { group: "answered", glyph: "↩", text: "replied — no code change needed", tone: "good" }
+      : { group: "todo", glyph: "⚠", text: "replied, but no fix applied or pushed — mark done if fixed elsewhere", tone: "warn" };
+  }
+  if (fix !== null && fix.status === "failed") return { group: "todo", glyph: "✕", text: "fix failed — not addressed", tone: "warn" };
+  if (st.draft !== null && st.draft.trim() !== "") return { group: "todo", glyph: "○", text: "reply drafted — not addressed", tone: "accent" };
   if (st.triage === "address") return { group: "todo", glyph: "●", text: "to address", tone: "warn" };
   return { group: "todo", glyph: "○", text: "new", tone: "muted" };
 }

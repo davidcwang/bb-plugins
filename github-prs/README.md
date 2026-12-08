@@ -51,7 +51,29 @@ workers are told to build and test offline from the module cache
 (`GOPROXY=off`, `GOCACHE` under `$TMPDIR`) and to read dependency code, such
 as generated proto types, there.
 
-CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`.
+The workspace is the only place the plugin writes. If it can't be set up,
+applying a fix fails with the reason rather than falling back to a checkout.
+The source clone it is added from is a primary clone under the repos directory
+(linked worktrees are skipped), chosen deterministically.
+
+- **Update from base / Merge PR branch** merges `origin/<base>` (or the PR
+  branch, when it moved on GitHub) into the workspace. A clean merge is
+  committed locally; conflicts leave the merge in progress, with **Resolve
+  conflicts with Claude** (a worker edits the conflicted files, regenerates
+  generated code, compile-checks), **Commit merge**, and **Abort merge**. The
+  push stays a plain fast-forward.
+- **Other checkouts**: a checkout of the PR branch elsewhere (an agent's ticket
+  worktree, say) with changes the PR lacks is flagged in the bar, with
+  **Import into workspace** to copy them in (the checkout is left as is).
+- **Comment status** is grouped by where the code change is: not addressed,
+  fix proposed (not applied), applied locally (not staged / staged /
+  committed, not pushed), and pushed to the PR. A reply is shown beside it;
+  replying while no fix is applied or pushed is flagged. Fixes committed in the
+  workspace and pushed outside the panel are detected as pushed.
+
+CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`,
+`bb github-prs workspace <owner/repo#number>` (prints the workspace path and
+state, setting it up if needed — do PR work there, not in a separate checkout).
 
 Settings: `searchQuery`, `reposDir`, `replyVoice` (standing guidance for
 drafted replies).

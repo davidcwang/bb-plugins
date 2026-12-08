@@ -388,6 +388,12 @@ export const reviewWorktreeSchema = z.object({
   ahead: z.number().default(0),
   /** The PR head moved on GitHub past what the local changes sit on. */
   behind: z.boolean().default(false),
+  /** Commits on origin/<base> the workspace doesn't have yet ("Update from base" merges them). */
+  baseBehind: z.number().default(0),
+  /** A merge (from base or the PR head) is in progress in the workspace. */
+  merging: z.boolean().default(false),
+  /** Paths still unmerged in that merge. */
+  conflicts: z.array(z.string()).default([]),
   /** Hash of the dependency lockfiles last downloaded for (go.sum), so unchanged deps aren't refetched. */
   depsHash: z.string().default(""),
   /** Why the last dependency download failed, if it did. */
