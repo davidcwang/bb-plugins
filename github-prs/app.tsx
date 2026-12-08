@@ -894,7 +894,7 @@ function FixPanel({
           ) : (
             <Chip tone="warn">conflicts with workspace</Chip>
           ))}
-        {fix.status === "applied" && <Chip tone="good">{(fix.pushedAt ?? null) !== null ? "pushed" : "applied"} {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
+        {fix.status === "applied" && <StageChip stage={(fix.pushedAt ?? null) !== null ? "pushed" : (fix.stage ?? "unstaged")} />}
         {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
       </div>
       {fix.error !== null && <p className="text-xs text-destructive">{fix.error}</p>}
@@ -1181,7 +1181,7 @@ function ItemWorkbench({
             </button>
             {fix.status === "pending" && <Spinner label="working…" />}
             {fix.status === "ready" && !fixOpen && <Chip tone="accent">ready</Chip>}
-            {fix.status === "applied" && <Chip tone="good">{(fix.pushedAt ?? null) !== null ? "pushed" : "applied"} {fix.appliedAt === null ? "" : ago(fix.appliedAt)}</Chip>}
+            {fix.status === "applied" && <StageChip stage={(fix.pushedAt ?? null) !== null ? "pushed" : (fix.stage ?? "unstaged")} />}
             {fix.status === "failed" && <Chip tone="bad">failed</Chip>}
             <div className="flex-1" />
             {onDiscuss !== undefined && fix.status !== "pending" && (
@@ -1332,7 +1332,7 @@ function IssueCommentCard({
 
 // ---------------------------------------------------------------- detail
 
-type Tab = "overview" | "files" | "comments" | "review" | "walkthrough";
+type Tab = "overview" | "files" | "comments" | "review" | "walkthrough" | "workspace";
 
 const SEVERITY_TONE: Record<string, "bad" | "warn" | "muted"> = { bug: "bad", question: "warn", nit: "muted" };
 
@@ -2033,7 +2033,22 @@ const detailMemo = new Map<string, PrDetail>();
  * fix shares. Fixes are applied here; this bar shows what's applied, re-reviews
  * and tests it, commits it, and (separately) pushes it to the PR branch.
  */
-function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj: PrRef; hasCheckout: boolean; onError: (m: string) => void }) {
+function WorkspaceBar({
+  rpc,
+  refObj,
+  hasCheckout,
+  onError,
+  compact = false,
+  onOpen,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  hasCheckout: boolean;
+  onError: (m: string) => void;
+  /** One-line summary (top of every tab) that links to the Workspace tab. */
+  compact?: boolean;
+  onOpen?: () => void;
+}) {
   type Data = {
     workspace: ReviewWorktree | null;
     patch: string;
@@ -2042,10 +2057,13 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
     validation: ValidationState;
     accepted: Array<{ item: string; title: string; priority: string | null; summary: string }>;
     integration: Integration | null;
+    applied: Array<{ item: string; title: string; stage: "unstaged" | "staged" | "committed" | null; files: string[]; sharesWith: string[] }>;
+    staged: string[];
+    commitMessage: { status: "running" | "ready" | "failed"; message: string; threadId: string | null } | null;
   };
   const [data, setData] = useState<Data | null>(null);
   const key = prKey(refObj);
-  const [open, setOpen] = useRemembered<boolean>(`ghpr:${key}:workspace:open`, true);
+  const open = !compact;
   const [view, setView] = useState<"uncommitted" | "unpushed">("uncommitted");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
@@ -2059,6 +2077,14 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
   useRealtime(CHANGED, (payload: unknown) => {
     if ((payload as { key?: string })?.key === key) load();
   });
+  const drafted = data?.commitMessage?.status === "ready" ? data.commitMessage.message : null;
+  const lastDrafted = useRef<string | null>(null);
+  useEffect(() => {
+    if (drafted !== null && drafted !== lastDrafted.current) {
+      lastDrafted.current = drafted;
+      setMessage(drafted);
+    }
+  }, [drafted]);
   const ws = data?.workspace ?? null;
   if (ws === null) {
     return hasCheckout ? (
@@ -2116,9 +2142,11 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
         ) : (
           <span className="text-muted-foreground">in sync with the PR — every discussion and fix reads this copy</span>
         )}
-        <Button variant="outline" size="sm" className="h-6 text-[11px]" onClick={() => setOpen(!open)}>
-          {open ? "Hide" : pending ? "Validate & push" : "Validate"}
-        </Button>
+        {compact && onOpen !== undefined && (
+          <Button variant={pending ? "default" : "outline"} size="sm" className="h-6 text-[11px]" onClick={onOpen}>
+            {pending ? "Stage, validate & push" : "Open workspace"} <Icon name="ChevronRight" className="size-3" />
+          </Button>
+        )}
       </div>
       {ws.behind && (
         <p className="mt-1 text-yellow-600 dark:text-yellow-400">
@@ -2170,6 +2198,47 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
           {/* 1. changes */}
           {(files > 0 || ws.ahead > 0) && (
             <section className="space-y-2">
+              {(data?.applied.length ?? 0) > 0 && (
+                <div className="space-y-1 rounded-md border border-border bg-card p-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Fixes in the workspace</span>
+                    <div className="flex-1" />
+                    <Button variant="outline" size="sm" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("stage", () => rpc.call("workspace_stage", { ref: refObj, items: null, stage: true }))}>
+                      Stage all
+                    </Button>
+                    <Button variant="ghost" size="sm" className="h-6 text-[11px]" disabled={busy !== null || (data?.staged.length ?? 0) === 0} onClick={() => act("stage", () => rpc.call("workspace_stage", { ref: refObj, items: null, stage: false }))}>
+                      Unstage all
+                    </Button>
+                  </div>
+                  {data?.applied.map((a) => {
+                    const stage = a.stage ?? "unstaged";
+                    return (
+                      <div key={a.item} className="flex items-center gap-2">
+                        <StageChip stage={stage} />
+                        <span className="min-w-0 flex-1 truncate" title={a.files.join("\n")}>
+                          {a.title}
+                          <span className="ml-1.5 font-mono text-[10px] text-muted-foreground">{a.files.map((f) => f.split("/").pop()).join(", ")}</span>
+                        </span>
+                        {a.sharesWith.length > 0 && stage !== "committed" && (
+                          <span className="shrink-0 text-[10px] text-yellow-600 dark:text-yellow-400" title="Staging is per file, so these go together">
+                            shares files with {a.sharesWith.length} other
+                          </span>
+                        )}
+                        {stage === "unstaged" && (
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("stage", () => rpc.call("workspace_stage", { ref: refObj, items: [a.item], stage: true }))}>
+                            Stage
+                          </Button>
+                        )}
+                        {stage === "staged" && (
+                          <Button size="sm" variant="ghost" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("stage", () => rpc.call("workspace_stage", { ref: refObj, items: [a.item], stage: false }))}>
+                            Unstage
+                          </Button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <div className="flex items-center gap-2">
                 <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">1 · Changes</span>
                 <div className="inline-flex overflow-hidden rounded-md border border-border">
@@ -2233,18 +2302,42 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
           {/* 3. commit */}
           {files > 0 && (
             <section className="space-y-2">
-              <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">3 · Commit</div>
-              <div className="flex flex-wrap items-center gap-2">
-                <Input
-                  value={message}
-                  onChange={(e) => setMessage(e.target.value)}
-                  placeholder="Commit message"
-                  className="h-7 min-w-64 flex-1 text-xs"
-                />
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">3 · Commit</span>
+                <span className="text-muted-foreground">
+                  {(data?.staged.length ?? 0) === 0
+                    ? "nothing staged yet — stage the fixes to include"
+                    : `${data?.staged.length} staged file${data?.staged.length === 1 ? "" : "s"}: ${data?.staged.map((f) => f.split("/").pop()).join(", ")}`}
+                </span>
+                <div className="flex-1" />
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={busy !== null || message.trim() === ""}
+                  className="h-6 text-[11px]"
+                  disabled={busy !== null || (data?.staged.length ?? 0) === 0 || data?.commitMessage?.status === "running"}
+                  onClick={() => act("draftmsg", () => rpc.call("commit_message_draft", refObj))}
+                >
+                  {data?.commitMessage?.status === "running" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Bot" className="size-3.5" />}
+                  {data?.commitMessage?.status === "running" ? "Drafting…" : "Redraft"}
+                </Button>
+              </div>
+              {data?.commitMessage?.status === "failed" && <p className="text-destructive">Drafting the message didn't finish — try again.</p>}
+              <Textarea
+                value={message}
+                onChange={setMessage}
+                placeholder={
+                  data?.commitMessage?.status === "running"
+                    ? "Writing the commit message from the staged diff…"
+                    : "Stage changes and the commit message is written for you"
+                }
+                rows={3}
+              />
+              <p className="text-[10px] text-muted-foreground">Written automatically from the staged diff and the repo's commit style; rewritten when what's staged changes. Edit freely.</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null || message.trim() === "" || (data?.staged.length ?? 0) === 0}
                   onClick={() =>
                     act("commit", () =>
                       rpc.call("workspace_commit", { ref: refObj, message: message.trim() }).then((r) => {
@@ -2256,10 +2349,10 @@ function WorkspaceBar({ rpc, refObj, hasCheckout, onError }: { rpc: Rpc; refObj:
                   }
                 >
                   {busy === "commit" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Check" className="size-3.5" />}
-                  Commit locally
+                  Commit staged changes
                 </Button>
+                <span className="text-muted-foreground">Commits in the PR workspace only — nothing leaves your machine until you push.</span>
               </div>
-              <p className="text-muted-foreground">Commits in the PR workspace only — nothing leaves your machine until you push.</p>
             </section>
           )}
 
@@ -2385,6 +2478,16 @@ function IntegrationResult({ run }: { run: Integration }) {
       )}
     </div>
   );
+}
+
+function StageChip({ stage }: { stage: "unstaged" | "staged" | "committed" | "pushed" }) {
+  const look = {
+    unstaged: { tone: "warn", text: "◔ changed" },
+    staged: { tone: "accent", text: "◑ staged" },
+    committed: { tone: "accent", text: "◕ committed" },
+    pushed: { tone: "good", text: "✓ pushed" },
+  } as const;
+  return <Chip tone={look[stage].tone}>{look[stage].text}</Chip>;
 }
 
 function ValidationChip({ label, run, fresh }: { label: string; run: ValidationRun | null; fresh: boolean }) {
@@ -2798,7 +2901,9 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             })}
           </div>
         )}
-        <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} />
+        {tab !== "workspace" && (
+          <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} compact onOpen={() => setTab("workspace")} />
+        )}
       </div>
       {error !== null && (
         <p role="alert" className="rounded-md border border-destructive/40 px-3 py-2 text-sm text-destructive">
@@ -2813,6 +2918,13 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             ["comments", "Comments", unresolvedCount],
             ["review", "Review", detail.review.findings.filter((f) => f.status === "open").length || null],
             ["walkthrough", "Walkthrough", detail.walkthrough.steps.length || null],
+            [
+              "workspace",
+              "Workspace",
+              Object.values(detail.items).filter(
+                (it) => it.fix !== null && (it.fix.pushedAt ?? null) === null && (it.fix.status === "applied" || (it.fix.status === "ready" && (it.fix.acceptedAt ?? null) !== null)),
+              ).length || null,
+            ],
           ] as Array<[Tab, string, number | null]>
         ).map(([id, label, count]) => (
           <button
@@ -2996,6 +3108,8 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
           )}
         </div>
       )}
+
+      {tab === "workspace" && <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} />}
 
       {tab === "walkthrough" && (
         <WalkthroughView
@@ -3303,7 +3417,12 @@ function commentStatus(e: CommentEntry): { group: CommentGroup; glyph: string; t
   if (st.triage === "done") return { group: "addressed", glyph: "✓", text: replied ? "done · replied" : "done", tone: "good" };
   // A code change that isn't on the PR yet keeps the comment in progress, replied or not.
   const and = replied ? " · replied" : "";
-  if (fix !== null && fix.status === "applied") return { group: "progress", glyph: "◐", text: `applied — push to finish${and}`, tone: "accent" };
+  if (fix !== null && fix.status === "applied") {
+    const stage = fix.stage ?? "unstaged";
+    if (stage === "committed") return { group: "progress", glyph: "◕", text: `committed — not pushed${and}`, tone: "accent" };
+    if (stage === "staged") return { group: "progress", glyph: "◑", text: `staged — not committed${and}`, tone: "accent" };
+    return { group: "progress", glyph: "◔", text: `changed locally — not staged${and}`, tone: "warn" };
+  }
   if (fix !== null && fix.status === "ready" && (fix.acceptedAt ?? null) !== null) return { group: "progress", glyph: "◑", text: `fix accepted — waiting to apply${and}`, tone: "good" };
   if (fix !== null && fix.status === "ready" && (fix.conflict ?? null) !== null) return { group: "progress", glyph: "⚠", text: `fix conflicts — rebuild${and}`, tone: "warn" };
   if (fix !== null && fix.status === "ready") return { group: "progress", glyph: "◐", text: `fix proposed — review & accept${and}`, tone: "accent" };

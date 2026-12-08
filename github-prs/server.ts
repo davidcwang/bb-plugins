@@ -195,8 +195,30 @@ export const rpcContract = defineRpcContract({
       validation: validationStateSchema,
       /** Accepted, not-yet-applied fixes in the order they'd be applied. */
       accepted: z.array(z.object({ item: z.string(), title: z.string(), priority: z.string().nullable(), summary: z.string() })),
+      /** Applied, unpushed fixes and where each sits in git. */
+      applied: z.array(
+        z.object({
+          item: z.string(),
+          title: z.string(),
+          stage: z.enum(["unstaged", "staged", "committed"]).nullable(),
+          files: z.array(z.string()),
+          /** Other applied fixes touching the same files (staging is per file). */
+          sharesWith: z.array(z.string()),
+        }),
+      ),
+      staged: z.array(z.string()),
+      commitMessage: z.object({ status: z.enum(["running", "ready", "failed"]), message: z.string(), threadId: z.string().nullable() }).nullable(),
       integration: integrationSchema.nullable(),
     }),
+  },
+  workspace_stage: {
+    /** items: the fixes whose files to (un)stage; null = every change in the workspace. */
+    input: z.object({ ref: prRefSchema, items: z.array(z.string()).nullable(), stage: z.boolean() }),
+    output: z.object({ ok: z.literal(true) }),
+  },
+  commit_message_draft: {
+    input: prRefSchema,
+    output: z.object({ ok: z.literal(true) }),
   },
   workspace_commit: {
     input: z.object({ ref: prRefSchema, message: z.string().min(1).max(2000) }),
@@ -1330,7 +1352,7 @@ export default async function plugin(bb: BbPluginApi) {
       ghprItem: item,
     });
     return mutateItem(ref, item, (it) => {
-      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null, conflict: null, acceptedAt: null };
+      it.fix = { status: "pending", summary: "", patch: "", notes: [], error: null, threadId, appliedAt: null, pushedAt: null, conflict: null, acceptedAt: null, stage: null };
     });
   }
 
@@ -1843,6 +1865,26 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.agents.registerTool({
+    name: "ghpr_publish_commit_message",
+    description: "Publish the drafted commit message for the staged changes in the PR workspace. The author edits it and commits from the panel.",
+    presentation: { label: { pending: "Publishing commit message", completed: "Published commit message" } },
+    parameters: z.object({ message: z.string().min(1).max(8000) }),
+    async execute({ message }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        const cur = await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref));
+        await bb.storage.kv.set(commitMsgKey(ref), { status: "ready", message: message.trim(), threadId, forStaged: cur?.forStaged });
+        realtimePing(ref);
+        return "Commit message is in the PR panel.";
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
     name: "ghpr_report_integration",
     description: "Report the result of applying the accepted fixes to the PR workspace: one result per fix and a summary.",
     presentation: { label: { pending: "Reporting applied fixes", completed: "Reported applied fixes" } },
@@ -1996,6 +2038,7 @@ export default async function plugin(bb: BbPluginApi) {
             pushedAt: null,
             conflict: null,
             acceptedAt: null,
+            stage: null,
           };
         });
         return "Proposed fix published to the PR panel.";
@@ -2399,6 +2442,13 @@ export default async function plugin(bb: BbPluginApi) {
           "You are a read-only worker building a ground-up walkthrough of one PR. Publish it with one ghpr_publish_walkthrough call; never edit files, never run git write commands, never post to GitHub.",
       };
     }
+    if (kind === "commitmsg") {
+      return {
+        tools: ["ghpr_publish_commit_message"],
+        skills: [],
+        instructions: "You write one git commit message for staged changes and publish it with ghpr_publish_commit_message. Read-only: never edit files, commit, push, or post to GitHub.",
+      };
+    }
     if (kind === "integrate") {
       return {
         tools: ["ghpr_report_integration"],
@@ -2457,6 +2507,14 @@ export default async function plugin(bb: BbPluginApi) {
       const review = (await readState(ref)).review;
       if (review?.locating === true && review.locateThreadId === threadId) {
         await mutateReview(ref, (r) => void (r.locating = false));
+      }
+      return;
+    }
+    if (kind === "commitmsg") {
+      const cm = await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref));
+      if (cm?.status === "running" && cm.threadId === threadId) {
+        await bb.storage.kv.set(commitMsgKey(ref), { ...cm, status: "failed" });
+        realtimePing(ref);
       }
       return;
     }
@@ -2589,6 +2647,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     });
     await recheckFixes(ref);
+    await syncFixStages(ref);
     realtimePing(ref);
     return {
       applied: true,
@@ -2690,21 +2749,161 @@ export default async function plugin(bb: BbPluginApi) {
     void recheckFixes(ref).catch(() => undefined);
     const accepted = await acceptedFixes(ref);
     const integration = (await bb.storage.kv.get<Integration>(integrationKey(ref))) ?? null;
-    if (wt === null) return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation, accepted, integration };
+    const commitMessage = (await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref))) ?? null;
+    if (wt === null) return { workspace: null, patch: "", unpushedPatch: "", fingerprint: "", validation, accepted, integration, applied: [], staged: [], commitMessage };
+    await syncFixStages(ref, wt);
+    void autoDraftCommitMessage(ref, wt).catch((c: unknown) => bb.log.warn(`commit message draft: ${describe(c)}`));
+    const st = await readState(ref);
+    const appliedList = Object.entries(st.items)
+      .filter(([, it]) => it.fix?.status === "applied" && (it.fix.pushedAt ?? null) === null)
+      .map(([item, it]) => ({
+        item,
+        title: it.assessment?.title ?? it.fix?.summary.split(/(?<=\.)\s/)[0]?.slice(0, 140) ?? item,
+        stage: it.fix?.stage ?? null,
+        files: patchFiles(it.fix?.patch ?? ""),
+      }));
+    const applied = appliedList.map((a) => ({
+      ...a,
+      sharesWith: appliedList.filter((b) => b.item !== a.item && b.files.some((f) => a.files.includes(f))).map((b) => b.item),
+    }));
     const patch = wt.changes.length > 0 ? await workspacePatch(wt.path) : "";
     const unpushedPatch =
       wt.ahead > 0 && wt.upstreamSha !== "" ? await git(wt.path, ["-c", "core.quotepath=off", "diff", `${wt.upstreamSha}..HEAD`]).catch(() => "") : "";
-    return { workspace: wt, patch, unpushedPatch, fingerprint: await workspaceFingerprint(wt), validation, accepted, integration };
+    return {
+      workspace: wt,
+      patch,
+      unpushedPatch,
+      fingerprint: await workspaceFingerprint(wt),
+      validation,
+      accepted,
+      integration,
+      applied,
+      staged: stagedPaths(wt),
+      commitMessage,
+    };
+  }
+
+  /** Porcelain v1 "XY path" lines → per-path index (staged) / worktree (unstaged) flags. */
+  function fileStates(wt: ReviewWorktree): Map<string, { staged: boolean; unstaged: boolean }> {
+    const out = new Map<string, { staged: boolean; unstaged: boolean }>();
+    for (const line of wt.changes) {
+      if (line.length < 4) continue;
+      const x = line[0];
+      const y = line[1];
+      let path = line.slice(3);
+      if (path.includes(" -> ")) path = path.split(" -> ")[1];
+      path = path.replace(/^"|"$/g, "");
+      const untracked = x === "?" && y === "?";
+      out.set(path, { staged: !untracked && x !== " ", unstaged: untracked || y !== " " });
+    }
+    return out;
+  }
+  const stagedPaths = (wt: ReviewWorktree) => [...fileStates(wt)].filter(([, s]) => s.staged).map(([p]) => p);
+
+  /** Recompute each applied, unpushed fix's stage from the workspace's files. */
+  async function syncFixStages(ref: PrRef, known?: ReviewWorktree): Promise<void> {
+    const wt = known ?? (await readWorktree(ref));
+    if (wt === null) return;
+    const files = fileStates(wt);
+    const state = await readState(ref);
+    let changed = false;
+    for (const it of Object.values(state.items)) {
+      const fix = it.fix;
+      if (fix === null || fix === undefined) continue;
+      let stage: "unstaged" | "staged" | "committed" | null = null;
+      if (fix.status === "applied" && (fix.pushedAt ?? null) === null) {
+        const mine = patchFiles(fix.patch).map((p) => files.get(p));
+        if (mine.some((s) => s?.unstaged === true)) stage = "unstaged";
+        else if (mine.some((s) => s?.staged === true)) stage = "staged";
+        else if (wt.ahead > 0) stage = "committed";
+      }
+      if ((fix.stage ?? null) !== stage) {
+        fix.stage = stage;
+        changed = true;
+      }
+    }
+    if (changed) {
+      await bb.storage.kv.set(stateKey(ref), state);
+      realtimePing(ref);
+    }
+  }
+
+  async function workspaceStage(ref: PrRef, items: string[] | null, stage: boolean): Promise<{ ok: true }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    let paths: string[] | null = null;
+    if (items !== null) {
+      const state = await readState(ref);
+      paths = [...new Set(items.flatMap((i) => patchFiles(state.items[i]?.fix?.patch ?? "")))];
+      // Only paths that actually have changes (git errors on clean, unknown paths).
+      const changed = fileStates(wt);
+      paths = paths.filter((p) => changed.has(p));
+      if (paths.length === 0) return { ok: true };
+    }
+    if (stage) await git(wt.path, ["add", "-A", "--", ...(paths ?? ["."])]);
+    else await git(wt.path, ["restore", "--staged", "--", ...(paths ?? ["."])]);
+    await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...(await inspectWorktree(wt.path, wt.headRefName)) });
+    await syncFixStages(ref);
+    realtimePing(ref);
+    return { ok: true };
+  }
+
+  /** forStaged: hash of the staged diff the message describes, so a changed selection gets a new one. */
+  type CommitMsg = { status: "running" | "ready" | "failed"; message: string; threadId: string | null; forStaged?: string };
+  async function stagedHash(dir: string): Promise<string> {
+    const { createHash } = await import("node:crypto");
+    const diff = await git(dir, ["diff", "--cached"]).catch(() => "");
+    return diff.trim() === "" ? "" : createHash("sha1").update(diff).digest("hex").slice(0, 16);
+  }
+  /** Draft a commit message on its own whenever what's staged changes. */
+  async function autoDraftCommitMessage(ref: PrRef, wt: ReviewWorktree): Promise<void> {
+    const hash = await stagedHash(wt.path);
+    if (hash === "") return;
+    const cm = await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref));
+    if (cm?.status === "running" || cm?.forStaged === hash) return;
+    await draftCommitMessage(ref, hash);
+  }
+  const commitMsgKey = (ref: PrRef) => `commitmsg:${prKey(ref)}`;
+  async function draftCommitMessage(ref: PrRef, forStaged?: string): Promise<{ ok: true }> {
+    const wt = await readWorktree(ref);
+    if (wt === null) throw new Error("This PR has no workspace.");
+    const staged = stagedPaths(wt);
+    if (staged.length === 0) throw new Error("Stage the changes to commit first; the message describes what's staged.");
+    const state = await readState(ref);
+    const fixes = Object.entries(state.items)
+      .filter(([, it]) => it.fix?.status === "applied" && it.fix.stage === "staged")
+      .map(([item, it]) => `- ${item}${it.assessment !== null && it.assessment !== undefined ? ` (${it.assessment.title})` : ""}: ${it.fix?.summary.replace(/\s+/g, " ")}`);
+    const key = prKey(ref);
+    const prompt = [
+      `Write the git commit message for the changes STAGED in the PR workspace ${JSON.stringify(wt.path)} for GitHub PR ${key} (branch ${wt.headRefName}).`,
+      `Read \`git -C ${wt.path} diff --cached\` (only staged changes go in this commit) and \`git -C ${wt.path} log -8 --format='%s%n%b---'\` to match the repo's conventions: subject prefix style (feat:/fix:/refactor: …), ticket references (look at the branch name and earlier subjects for an id like HSS-123), subject length, and body format.`,
+      fixes.length > 0 ? `The staged changes address these review comments:\n${fixes.join("\n")}` : null,
+      `Write: a subject line under ~72 characters in the repo's style; a blank line; a short body (wrapped at ~72) explaining what changed and why, as bullets if the repo does that. Describe the code, not the review process. No trailers, no AI attribution.`,
+      `Publish it with ghpr_publish_commit_message, then reply with one line and stop. Never edit files, commit, or push.`,
+    ]
+      .filter((x): x is string => x !== null)
+      .join("\n\n");
+    const threadId = await spawnWorker(`Commit message: ${key}`, prompt, { ghprKind: "commitmsg", ghprPr: key });
+    const previous = await bb.storage.kv.get<CommitMsg>(commitMsgKey(ref));
+    await bb.storage.kv.set(commitMsgKey(ref), {
+      status: "running",
+      message: previous?.message ?? "",
+      threadId,
+      forStaged: forStaged ?? (await stagedHash(wt.path)),
+    } satisfies CommitMsg);
+    realtimePing(ref);
+    return { ok: true };
   }
 
   async function workspaceCommit(ref: PrRef, message: string): Promise<{ detail: string }> {
     const wt = await readWorktree(ref);
     if (wt === null) throw new Error("This PR has no workspace.");
-    if (wt.changes.length === 0) throw new Error("Nothing to commit.");
-    await git(wt.path, ["add", "-A"]);
+    if (stagedPaths(wt).length === 0) throw new Error("Nothing is staged — stage the fixes to include first.");
     await git(wt.path, ["commit", "--quiet", "-m", message]);
     const after = await inspectWorktree(wt.path, wt.headRefName);
     await bb.storage.kv.set(worktreeKey(ref), { ...wt, ...after });
+    await bb.storage.kv.delete(commitMsgKey(ref));
+    await syncFixStages(ref);
     realtimePing(ref);
     const sha = after.headSha.slice(0, 10);
     return { detail: `Committed ${sha} in the PR workspace (not pushed).` };
@@ -2713,8 +2912,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function workspacePush(ref: PrRef): Promise<{ detail: string }> {
     const wt = await readWorktree(ref);
     if (wt === null) throw new Error("This PR has no workspace.");
-    if (wt.changes.length > 0) throw new Error("There are uncommitted changes in the workspace — commit them first.");
-    if (wt.ahead === 0) throw new Error("Nothing to push.");
+    if (wt.ahead === 0) throw new Error("Nothing committed to push — commit first.");
     if (wt.behind) {
       throw new Error(
         `The PR branch moved on GitHub (now ${wt.upstreamSha.slice(0, 12)}) since these changes were made; the push would be rejected. Discard and re-apply, or rebase in ${wt.path} yourself.`,
@@ -2730,14 +2928,17 @@ export default async function plugin(bb: BbPluginApi) {
       const state = await readState(ref);
       const now = new Date().toISOString();
       for (const it of Object.values(state.items)) {
-        if (it.fix?.status === "applied" && (it.fix.pushedAt ?? null) === null) {
+        // Only fixes whose change is fully committed went up; staged or unstaged ones stay local.
+        if (it.fix?.status === "applied" && (it.fix.pushedAt ?? null) === null && it.fix.stage === "committed") {
           it.fix.pushedAt = now;
+          it.fix.stage = null;
           if (it.triage !== "wont-fix") it.triage = "done";
         }
       }
       await bb.storage.kv.set(stateKey(ref), state);
     }
     await recheckFixes(ref);
+    await syncFixStages(ref);
     startDetailSync(ref);
     realtimePing(ref);
     return { detail: `Pushed ${ahead} commit(s) to ${wt.headRefName}.` };
@@ -3012,6 +3213,8 @@ export default async function plugin(bb: BbPluginApi) {
     fix_apply: ({ ref, item }) => applyFix(ref, item),
     workspace_get: (ref) => workspaceGet(ref),
     workspace_commit: ({ ref, message }) => workspaceCommit(ref, message),
+    workspace_stage: ({ ref, items, stage }) => workspaceStage(ref, items, stage),
+    commit_message_draft: (ref) => draftCommitMessage(ref),
     workspace_push: (ref) => workspacePush(ref),
     validate_start: ({ ref, kind }) => startValidation(ref, kind),
     fix_accept: ({ ref, item, accepted }) =>

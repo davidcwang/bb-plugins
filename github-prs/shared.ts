@@ -149,6 +149,11 @@ export const fixSchema = z.object({
   conflict: z.string().nullable().default(null),
   /** You accepted the proposal; "Apply accepted fixes" applies every accepted one together. */
   acceptedAt: z.string().nullable().default(null),
+  /**
+   * Where an applied fix's change sits in git, from the workspace's files:
+   * changed locally (unstaged), staged, committed (not pushed). Pushed is pushedAt.
+   */
+  stage: z.enum(["unstaged", "staged", "committed"]).nullable().default(null),
 });
 export type Fix = z.infer<typeof fixSchema>;
 
