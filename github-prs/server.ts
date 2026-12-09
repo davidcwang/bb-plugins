@@ -54,6 +54,11 @@ import {
   reviewWorktreeSchema,
   VALIDATION_KINDS,
   type ValidationKind,
+  type Risk,
+  type RiskLevel,
+  RISK_LEVELS,
+  riskSchema,
+  TITLE_RISK_RE,
   type ValidationState,
   validationStateSchema,
   type Integration,
@@ -74,6 +79,12 @@ export const rpcContract = defineRpcContract({
     }),
   },
   pr_get: { input: prRefSchema, output: z.object({ detail: prDetailSchema, syncing: z.boolean() }) },
+  risk_get: { input: prRefSchema, output: riskSchema.nullable() },
+  risk_start: { input: prRefSchema, output: riskSchema.nullable() },
+  risk_tag_title: {
+    input: z.object({ ref: prRefSchema, level: z.enum(RISK_LEVELS).nullable() }),
+    output: z.object({ title: z.string() }),
+  },
   pr_refresh: { input: prRefSchema, output: z.object({ syncing: z.boolean() }) },
   triage_set: {
     input: z.object({ ref: prRefSchema, item: z.string(), triage: z.enum(["pending", "address", "wont-fix", "done"]) }),
@@ -356,6 +367,7 @@ const searchNode = z.object({
   createdAt: z.string(),
   headRefName: z.string(),
   baseRefName: z.string(),
+  headRefOid: z.string().default(""),
   additions: z.number(),
   deletions: z.number(),
   changedFiles: z.number(),
@@ -374,7 +386,7 @@ query($q: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
-        number title url isDraft updatedAt createdAt headRefName baseRefName
+        number title url isDraft updatedAt createdAt headRefName baseRefName headRefOid
         additions deletions changedFiles reviewDecision
         repository { nameWithOwner }
         commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
@@ -549,6 +561,12 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Keep open PRs you've reviewed in Needs review (GitHub drops the review request once you submit any review). Ones you've approved are shown separately until they merge or close.",
       default: true,
     },
+    autoRisk: {
+      type: "boolean",
+      label: "Rate PR risk automatically",
+      description: "Rate each listed PR low / med / high risk (re-rated on every push), so you know how thorough a review needs to be.",
+      default: true,
+    },
     autoDiscuss: {
       type: "boolean",
       label: "Start discussions with each review",
@@ -707,6 +725,8 @@ export default async function plugin(bb: BbPluginApi) {
         commentCount: n.comments.totalCount,
         myReviewState: n.viewerLatestReview?.state ?? null,
         reviewRequested: false,
+        headSha: n.headRefOid,
+        risk: null,
       });
     }
     prs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
@@ -773,6 +793,97 @@ export default async function plugin(bb: BbPluginApi) {
     return list;
   }
 
+  // ---- risk assessment ----
+  const riskKey = (ref: PrRef) => `risk:${prKey(ref)}`;
+  async function readRisk(ref: PrRef): Promise<Risk | null> {
+    const r = await bb.storage.kv.get<Risk>(riskKey(ref));
+    return r === undefined ? null : riskSchema.parse(r);
+  }
+  async function withRisks(prs: PrSummary[]): Promise<PrSummary[]> {
+    return Promise.all(prs.map(async (p) => ({ ...p, risk: await readRisk(p) })));
+  }
+  const RISK_PARALLEL = 2;
+  const riskQueue: PrSummary[] = [];
+  const riskActive = new Set<string>();
+  /** Assess every listed PR whose head has no assessment yet (a new push re-assesses). */
+  async function autoAssessRisk(prs: PrSummary[]): Promise<void> {
+    const { autoRisk, hiddenPrs } = { ...(await settings.get()), hiddenPrs: await readHidden() };
+    if (!autoRisk) return;
+    for (const pr of prs) {
+      if (pr.headSha === "" || hiddenPrs.includes(prKey(pr))) continue;
+      const r = await readRisk(pr);
+      if (r !== null && (r.status === "running" || r.headSha === pr.headSha)) continue;
+      if (riskActive.has(prKey(pr)) || riskQueue.some((q) => prKey(q) === prKey(pr))) continue;
+      riskQueue.push(pr);
+    }
+    pumpRisk();
+  }
+  function pumpRisk(): void {
+    while (riskActive.size < RISK_PARALLEL && riskQueue.length > 0) {
+      const pr = riskQueue.shift()!;
+      riskActive.add(prKey(pr));
+      void startRisk(pr, pr.headSha).catch((c: unknown) => {
+        riskActive.delete(prKey(pr));
+        bb.log.warn(`risk ${prKey(pr)}: ${describe(c)}`);
+        pumpRisk();
+      });
+    }
+  }
+  function riskDone(ref: PrRef): void {
+    riskActive.delete(prKey(ref));
+    pumpRisk();
+  }
+
+  async function startRisk(ref: PrRef, headSha?: string): Promise<Risk | null> {
+    const current = await readRisk(ref);
+    if (current?.status === "running") return current;
+    const detail = await getDetail(ref);
+    const s = detail.summary;
+    const key = prKey(ref);
+    const declared = TITLE_RISK_RE.exec(s.title)?.[1] ?? null;
+    const prompt = [
+      `Rate how risky GitHub PR ${key} is, so its reviewer knows how thorough to be: "${s.title}" by ${detail.author}, ${s.headRefName} → ${s.baseRefName}, +${s.additions} −${s.deletions} across ${s.changedFiles} file(s).`,
+      `Read the diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\` (run gh as a standalone command) and the description:\n${detail.body.trim() === "" ? "(no description)" : detail.body.slice(0, 4000)}`,
+      declared === null ? null : `The author tagged the title [${declared}-risk]; judge independently and say if you disagree.`,
+      `Levels:
+- "low": safe to skim — docs, comments, tests only, renames, small isolated changes behind a flag, dependency patch bumps, UI copy; failure would be obvious and cheap.
+- "med": normal careful review — ordinary feature or bug-fix logic, new endpoints with tests, refactors that keep behavior, config for non-prod.
+- "high": review line by line — database migrations or backfills, auth/permissions/crypto/secrets, data deletion, concurrency/locking/idempotency, money or billing, public API/proto contract changes, prod infra/deploy config, wide refactors with weak tests, anything hard to roll back.
+Weigh blast radius and reversibility over size: a 5-line auth change can be high; a 2,000-line generated file is low.`,
+      `Publish once with ghpr_set_risk: level; reasons — 2–5 short bullets (each under ~120 chars) naming the concrete thing that drives the rating; focus — 0–4 short bullets on where a reviewer should look hardest (file or function names). Then reply with one line and stop. Never edit files or post to GitHub.`,
+    ]
+      .filter((x): x is string => x !== null)
+      .join("\n\n");
+    const threadId = await spawnWorker(`Risk: ${key}`, prompt, { ghprKind: "risk", ghprPr: key });
+    const risk: Risk = {
+      status: "running",
+      level: current?.level ?? null,
+      reasons: current?.reasons ?? [],
+      focus: current?.focus ?? [],
+      headSha: headSha ?? s.headSha ?? "",
+      assessedAt: current?.assessedAt ?? null,
+      threadId,
+      error: null,
+      model: await resolveRunModel(threadId),
+    };
+    await bb.storage.kv.set(riskKey(ref), risk);
+    bb.realtime.publish(CHANGED, { kind: "list" });
+    realtimePing(ref);
+    return risk;
+  }
+
+  /** Put (or replace, or remove) a "[low-risk]" style tag at the front of your PR's title on GitHub. */
+  async function tagTitle(ref: PrRef, level: RiskLevel | null): Promise<{ title: string }> {
+    const detail = await getDetail(ref);
+    if (detail.summary.role !== "author") throw new Error("Only your own PRs' titles are tagged.");
+    const bare = detail.summary.title.replace(TITLE_RISK_RE, "");
+    const title = level === null ? bare : `[${level}-risk] ${bare}`;
+    await gh(["api", `repos/${ref.owner}/${ref.repo}/pulls/${ref.number}`, "--method", "PATCH", "-f", `title=${title}`]);
+    startDetailSync(ref);
+    startListSync();
+    return { title };
+  }
+
   async function listPrs(refresh: boolean) {
     const cached = (await bb.storage.kv.get<{ prs: PrSummary[]; fetchedAt: string }>(LIST_KEY)) ?? null;
     if (cached === null) {
@@ -780,10 +891,12 @@ export default async function plugin(bb: BbPluginApi) {
       const result = { prs, fetchedAt: new Date().toISOString() };
       await bb.storage.kv.set(LIST_KEY, result);
       prefetchDetails(prs);
-      return { ...result, hidden: await readHidden(), syncing: false, error: null };
+      void autoAssessRisk(prs);
+      return { ...result, prs: await withRisks(prs), hidden: await readHidden(), syncing: false, error: null };
     }
     if (refresh || Date.now() - Date.parse(cached.fetchedAt) >= LIST_TTL_MS) startListSync();
-    return { ...cached, hidden: await readHidden(), syncing: syncing.has("list"), error: null };
+    void autoAssessRisk(cached.prs);
+    return { ...cached, prs: await withRisks(cached.prs), hidden: await readHidden(), syncing: syncing.has("list"), error: null };
   }
 
   async function fetchDetail(ref: PrRef): Promise<PrDetail> {
@@ -860,6 +973,8 @@ export default async function plugin(bb: BbPluginApi) {
         commentCount: pr.comments.nodes.length,
         myReviewState: listed?.myReviewState ?? null,
         reviewRequested: listed?.reviewRequested ?? false,
+        headSha: listed?.headSha ?? "",
+        risk: null,
       },
       body: pr.body,
       author: login(pr.author),
@@ -1483,10 +1598,13 @@ export default async function plugin(bb: BbPluginApi) {
     if (!claimed) return (await readState(ref)).review ?? emptyReview();
     const worktree = await ensureWorktree(ref, detail.summary);
     const codeDir = worktree?.path ?? detail.checkout?.path ?? null;
+    // Review depth follows the PR's risk: lighter for low, deeper for high.
+    const risk = await readRisk(ref);
+    const effort = risk?.level === "high" ? "xhigh" : risk?.level === "low" ? "medium" : "high";
     const prompt = [
       `You are reviewing GitHub PR ${key} on behalf of the reviewer (they were asked to review it; they make the final call on every finding).`,
       prContextText(detail, worktree),
-      `Run the review with the code-review skill: invoke the Skill tool with skill "code-review" and args "high https://github.com/${ref.owner}/${ref.repo}/pull/${ref.number} --max-findings 20"${codeDir === null ? "" : `, working from the ${worktree === null ? "checkout" : "PR-head worktree"} directory ${JSON.stringify(codeDir)}`}, and follow it to completion (it fetches the PR diff itself and verifies findings). Only if that skill is unavailable in this session, review manually: get the diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`, hunt for real bugs the change introduces, and verify every suspicion against the actual code.`,
+      `Run the review with the code-review skill: invoke the Skill tool with skill "code-review" and args "${effort} https://github.com/${ref.owner}/${ref.repo}/pull/${ref.number} --max-findings 20"${codeDir === null ? "" : `, working from the ${worktree === null ? "checkout" : "PR-head worktree"} directory ${JSON.stringify(codeDir)}`}, and follow it to completion (it fetches the PR diff itself and verifies findings). Only if that skill is unavailable in this session, review manually: get the diff with \`gh pr diff ${ref.number} --repo ${ref.owner}/${ref.repo}\`, hunt for real bugs the change introduces, and verify every suspicion against the actual code.`,
       `Map every finding the skill reports to the panel — do not add findings the skill did not report, and do not drop any it kept. For each:
 - severity (the kind): the skill's "important" → "bug"; "pre_existing" → "question" (say it is pre-existing in the comment); "nit" → "nit" (prefix its comment with "[nit]").
 - confidence: the skill's verify verdict CONFIRMED → "confirmed"; PLAUSIBLE (or no verify pass) → "plausible".
@@ -1918,6 +2036,33 @@ export default async function plugin(bb: BbPluginApi) {
         }
         const posted = (await readState(ref)).review?.findings.find((x) => x.id === id)?.status === "posted";
         return `Finding updated in the PR panel.${posted ? " It is already posted — the reviewer clicks Update on GitHub to push the new text and position." : ""}`;
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "ghpr_set_risk",
+    description: "Record how risky the PR this thread is assessing is (low / med / high) with the reasons and where to focus.",
+    presentation: { label: { pending: "Rating PR risk", completed: "Rated PR risk" } },
+    parameters: z.object({
+      level: z.enum(RISK_LEVELS),
+      reasons: z.array(z.string().min(1).max(300)).min(1).max(6),
+      focus: z.array(z.string().min(1).max(300)).max(5).default([]),
+    }),
+    async execute({ level, reasons, focus }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        const cur = await readRisk(ref);
+        if (cur === null || cur.threadId !== threadId) return toolError("This assessment was superseded; nothing recorded.");
+        await bb.storage.kv.set(riskKey(ref), { ...cur, status: "done", level, reasons, focus, assessedAt: new Date().toISOString(), error: null });
+        riskDone(ref);
+        bb.realtime.publish(CHANGED, { kind: "list" });
+        realtimePing(ref);
+        return "Risk recorded in the PR panel.";
       } catch (cause) {
         return toolError(describe(cause));
       }
@@ -2522,6 +2667,13 @@ export default async function plugin(bb: BbPluginApi) {
           "You are a read-only worker building a ground-up walkthrough of one PR. Publish it with one ghpr_publish_walkthrough call; never edit files, never run git write commands, never post to GitHub.",
       };
     }
+    if (kind === "risk") {
+      return {
+        tools: ["ghpr_set_risk"],
+        skills: [],
+        instructions: "You rate one PR's review risk and record it with one ghpr_set_risk call. Read-only: never edit files or post to GitHub.",
+      };
+    }
     if (kind === "commitmsg") {
       return {
         tools: ["ghpr_publish_commit_message"],
@@ -2596,6 +2748,15 @@ export default async function plugin(bb: BbPluginApi) {
       if (review?.locating === true && review.locateThreadId === threadId) {
         await mutateReview(ref, (r) => void (r.locating = false));
       }
+      return;
+    }
+    if (kind === "risk") {
+      const cur = await readRisk(ref);
+      if (cur?.status === "running" && cur.threadId === threadId) {
+        await bb.storage.kv.set(riskKey(ref), { ...cur, status: "failed", error: "The assessment finished without a rating." });
+        bb.realtime.publish(CHANGED, { kind: "list" });
+      }
+      riskDone(ref);
       return;
     }
     if (kind === "commitmsg") {
@@ -3660,6 +3821,9 @@ export default async function plugin(bb: BbPluginApi) {
     commit_message_draft: (ref) => draftCommitMessage(ref),
     workspace_push: (ref) => workspacePush(ref),
     validate_start: ({ ref, kind }) => startValidation(ref, kind),
+    risk_get: (ref) => readRisk(ref),
+    risk_start: (ref) => startRisk(ref),
+    risk_tag_title: ({ ref, level }) => tagTitle(ref, level),
     fix_accept: ({ ref, item, accepted }) =>
       mutateItem(ref, item, (it) => {
         if (it.fix !== null && it.fix.status === "ready") it.fix.acceptedAt = accepted ? new Date().toISOString() : null;

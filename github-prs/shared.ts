@@ -26,6 +26,33 @@ export const prRefSchema = z.object({
 export type PrRef = z.infer<typeof prRefSchema>;
 export const prKey = (ref: PrRef) => `${ref.owner}/${ref.repo}#${ref.number}`;
 
+// ---- risk: how carefully a PR needs reviewing ----
+export const RISK_LEVELS = ["low", "med", "high"] as const;
+export type RiskLevel = (typeof RISK_LEVELS)[number];
+export const riskSchema = z.object({
+  status: z.enum(["running", "done", "failed"]),
+  level: z.enum(RISK_LEVELS).nullable(),
+  /** Why, as short bullets. */
+  reasons: z.array(z.string()).default([]),
+  /** Where a reviewer should look hardest. */
+  focus: z.array(z.string()).default([]),
+  /** The head commit it was assessed at; a new push makes it stale. */
+  headSha: z.string(),
+  assessedAt: z.string().nullable(),
+  threadId: z.string().nullable(),
+  error: z.string().nullable().default(null),
+  model: z.object({ providerId: z.string(), model: z.string(), reasoningLevel: z.string() }).nullable().default(null),
+});
+export type Risk = z.infer<typeof riskSchema>;
+/** A risk tag the author put in the title, e.g. "[med-risk] Fix…". */
+export const TITLE_RISK_RE = /^\s*\[(low|med|medium|high)[- ]risk\]\s*/i;
+export function titleRisk(title: string): RiskLevel | null {
+  const m = TITLE_RISK_RE.exec(title);
+  if (m === null) return null;
+  const v = m[1].toLowerCase();
+  return v === "medium" ? "med" : (v as RiskLevel);
+}
+
 export const prSummarySchema = z.object({
   owner: z.string(),
   repo: z.string(),
@@ -50,6 +77,10 @@ export const prSummarySchema = z.object({
   myReviewState: z.string().nullable().default(null),
   /** Your review is currently requested on it. */
   reviewRequested: z.boolean().default(false),
+  /** Head commit sha. */
+  headSha: z.string().default(""),
+  /** The plugin's risk assessment (merged in by the list). */
+  risk: riskSchema.nullable().default(null),
 });
 export type PrSummary = z.infer<typeof prSummarySchema>;
 

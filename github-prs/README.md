@@ -71,6 +71,13 @@ The source clone it is added from is a primary clone under the repos directory
   replying while no fix is applied or pushed is flagged. Fixes committed in the
   workspace and pushed outside the panel are detected as pushed.
 
+**Risk** — every listed PR (yours and ones waiting on your review) is rated
+low / med / high risk by a worker, re-rated on each push, two at a time: a
+badge in the list and a "why / look hardest at" panel on the PR. Review
+rounds scale with it (code-review at medium / high / xhigh effort). On your
+own PRs, "Tag title" puts `[low-risk]` / `[med-risk]` / `[high-risk]` at the
+front of the GitHub title (only when you click it). Setting: `autoRisk`.
+
 CLI: `bb github-prs list`, `bb github-prs comments <owner/repo#number>`,
 `bb github-prs workspace <owner/repo#number>` (prints the workspace path and
 state, setting it up if needed — do PR work there, not in a separate checkout).

@@ -38,6 +38,9 @@ import {
   type ItemState,
   type PrDetail,
   type ReviewWorktree,
+  type Risk,
+  type RiskLevel,
+  titleRisk,
   type ValidationKind,
   type ValidationRun,
   type ValidationState,
@@ -421,6 +424,117 @@ function PrListPage({ onOpen }: { onOpen: (ref: PrRef) => void }) {
   );
 }
 
+const RISK_LOOK: Record<RiskLevel, { label: string; cls: string; hint: string }> = {
+  low: { label: "low risk", cls: "border-green-600/40 bg-green-600/10 text-green-700 dark:text-green-400", hint: "safe to skim" },
+  med: { label: "med risk", cls: "border-yellow-500/50 bg-yellow-500/10 text-yellow-700 dark:text-yellow-400", hint: "normal careful review" },
+  high: { label: "high risk", cls: "border-red-600/50 bg-red-600/10 text-red-700 dark:text-red-400", hint: "review line by line" },
+};
+
+function RiskBadge({ risk, headSha }: { risk: Risk | null; headSha?: string }) {
+  if (risk === null) return null;
+  if (risk.level === null) {
+    return risk.status === "running" ? <Chip>rating risk…</Chip> : null;
+  }
+  const look = RISK_LOOK[risk.level];
+  const stale = headSha !== undefined && headSha !== "" && risk.headSha !== headSha;
+  return (
+    <span
+      title={`${look.hint}\n${risk.reasons.map((r) => `• ${r}`).join("\n")}`}
+      className={cn("inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold", look.cls, stale && "opacity-60")}
+    >
+      {look.label}
+      {(stale || risk.status === "running") && <span className="font-normal">{risk.status === "running" ? "· re-rating" : "· older push"}</span>}
+    </span>
+  );
+}
+
+/** The PR's risk rating, why, where to look — and for your own PR, a title tag. */
+function RiskPanel({ rpc, refObj, title, mine, onError }: { rpc: Rpc; refObj: PrRef; title: string; mine: boolean; onError: (m: string) => void }) {
+  const [risk, setRisk] = useState<Risk | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [open, setOpen] = useRemembered<boolean>("ghpr:risk:open", false);
+  const key = prKey(refObj);
+  const load = useCallback(() => {
+    rpc.call("risk_get", refObj).then(setRisk, () => undefined);
+  }, [rpc, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => load(), [load]);
+  useRealtime(CHANGED, (payload: unknown) => {
+    const p = payload as { key?: string; kind?: string };
+    if (p?.key === key || p?.kind === "list") load();
+  });
+  const act = (label: string, work: () => Promise<unknown>) => {
+    setBusy(label);
+    work()
+      .then(load)
+      .catch((c) => onError(describe(c)))
+      .finally(() => setBusy(null));
+  };
+  const declared = titleRisk(title);
+  const level = risk?.level ?? null;
+  return (
+    <div className="mt-2 text-[11px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-medium">Risk</span>
+        {level !== null ? <RiskBadge risk={risk} /> : risk?.status === "running" ? <Spinner label="Rating risk…" /> : <span className="text-muted-foreground">not rated</span>}
+        {level !== null && <span className="text-muted-foreground">{RISK_LOOK[level].hint}</span>}
+        {declared !== null && (
+          <span className="text-muted-foreground">
+            · title says <span className="font-mono">[{declared}-risk]</span>
+            {level !== null && declared !== level && <span className="text-yellow-600 dark:text-yellow-400"> (differs)</span>}
+          </span>
+        )}
+        {risk?.reasons.length ? (
+          <button type="button" className="text-muted-foreground underline-offset-2 hover:underline" onClick={() => setOpen(!open)}>
+            {open ? "hide why" : "why?"}
+          </button>
+        ) : null}
+        <div className="flex-1" />
+        {mine && level !== null && declared !== level && (
+          <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("tag", () => rpc.call("risk_tag_title", { ref: refObj, level }))}>
+            {busy === "tag" ? <Icon name="Loader" className="size-3 animate-spin" /> : null}
+            Tag title [{level}-risk]
+          </Button>
+        )}
+        {mine && declared !== null && (
+          <Button size="sm" variant="ghost" className="h-6 text-[11px]" disabled={busy !== null} onClick={() => act("tag", () => rpc.call("risk_tag_title", { ref: refObj, level: null }))}>
+            Remove tag
+          </Button>
+        )}
+        <Button size="sm" variant="ghost" className="h-6 text-[11px]" disabled={busy !== null || risk?.status === "running"} onClick={() => act("rate", () => rpc.call("risk_start", refObj))}>
+          <Icon name="RefreshCw" className="size-3" /> {level === null ? "Rate" : "Re-rate"}
+        </Button>
+      </div>
+      {open && risk !== null && (
+        <div className="mt-1.5 grid gap-x-6 gap-y-1 rounded-md border border-border bg-card px-3 py-2 md:grid-cols-2">
+          <div>
+            <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Why</div>
+            <ul className="list-disc space-y-0.5 pl-4">
+              {risk.reasons.map((r, i) => (
+                <li key={i}>{r}</li>
+              ))}
+            </ul>
+          </div>
+          {risk.focus.length > 0 && (
+            <div>
+              <div className="mb-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Look hardest at</div>
+              <ul className="list-disc space-y-0.5 pl-4">
+                {risk.focus.map((r, i) => (
+                  <li key={i}>{r}</li>
+                ))}
+              </ul>
+            </div>
+          )}
+          <div className="text-[10px] text-muted-foreground md:col-span-2">
+            {risk.assessedAt !== null && `rated ${ago(risk.assessedAt)} at ${risk.headSha.slice(0, 8)}`}
+            {runModelLabel(risk.model) !== null && ` · ${runModelLabel(risk.model)}`}
+            {" · "}review rounds on this PR run code-review at {level === "high" ? "xhigh" : level === "low" ? "medium" : "high"} effort
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function PrRows({
   prs,
   onOpen,
@@ -464,6 +578,7 @@ function PrRows({
                 </div>
                 <div className="flex shrink-0 flex-col items-end gap-1">
                   <div className="flex items-center gap-1.5">
+                    <RiskBadge risk={pr.risk} headSha={pr.headSha} />
                     {pr.isDraft && <Chip>draft</Chip>}
                     {pr.role === "reviewer" && myReviewChip(pr)}
                     {decisionChip(pr.reviewDecision)}
@@ -3194,6 +3309,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             })}
           </div>
         )}
+        <RiskPanel rpc={rpc} refObj={refObj} title={detail.summary.title} mine={detail.summary.role === "author"} onError={setError} />
         {tab !== "workspace" && (
           <WorkspaceBar rpc={rpc} refObj={refObj} hasCheckout={detail.checkout !== null} onError={setError} compact onOpen={() => setTab("workspace")} />
         )}
