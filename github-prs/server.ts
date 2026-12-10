@@ -3494,10 +3494,19 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
       }
       await bb.storage.kv.set(stateKey(ref), state);
       await bb.storage.kv.set(integrationKey(ref), { ...run, status: "done", finishedAt: now, results: outcome.results, summary: outcome.summary });
+      // Stage what landed (hand-merged edits aren't staged by git apply), so it's ready to commit.
+      const wtNow = await readWorktree(ref);
+      const paths = [...new Set(run.items.filter((i) => landed.has(i)).flatMap((i) => patchFiles(state.items[i]?.fix?.patch ?? "")))];
+      if (wtNow !== null && paths.length > 0) {
+        const changed = fileStates(wtNow);
+        const present = paths.filter((p) => changed.has(p));
+        if (present.length > 0) await git(wtNow.path, ["add", "-A", "--", ...present]).catch((c: unknown) => bb.log.warn(`stage after integrate: ${describe(c)}`));
+      }
     }
     const wt = await readWorktree(ref);
     if (wt !== null) await bb.storage.kv.set(worktreeKey(ref), wt);
     await recheckFixes(ref);
+    await syncFixStages(ref);
     realtimePing(ref);
     if (!("error" in outcome) && run.validateAfter) {
       for (const kind of VALIDATION_KINDS) void startValidation(ref, kind).catch((c: unknown) => bb.log.warn(`validate after integrate: ${describe(c)}`));

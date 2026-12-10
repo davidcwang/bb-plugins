@@ -1518,12 +1518,37 @@ function patchOf(path: string, slice: MergedLine[], all: MergedLine[], startInde
 // Our own "show more" buttons replace Pierre's collapsed-lines bars.
 const HIDE_SEPARATORS = "[data-separator]{display:none!important}";
 
+/** Apply one file's unified patch to its lines (hunks by old-side start; tolerant of bad counts). */
+function applyFilePatch(lines: string[], filePatch: string): string[] {
+  const out: string[] = [];
+  let at = 0; // index into lines
+  let inHunk = false;
+  for (const raw of filePatch.split("\n")) {
+    const m = /^@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@/.exec(raw);
+    if (m !== null) {
+      const start = Math.max(0, Number(m[1]) - (m[2] === "0" ? 0 : 1));
+      while (at < start && at < lines.length) out.push(lines[at++]);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk || raw.startsWith("\\")) continue;
+    if (raw.startsWith("+")) out.push(raw.slice(1));
+    else if (raw.startsWith("-")) at++;
+    else if (raw.startsWith(" ") || raw === "") {
+      if (at < lines.length) out.push(lines[at++]);
+    }
+  }
+  while (at < lines.length) out.push(lines[at++]);
+  return out;
+}
+
 function FileContext({
   rpc,
   refObj,
   path,
   active,
   patch,
+  fixPatch = null,
 }: {
   rpc: Rpc;
   refObj: PrRef;
@@ -1531,6 +1556,8 @@ function FileContext({
   active: FindingRef;
   /** This PR's unified patch for the file, if it changed. */
   patch: string | null;
+  /** A proposed fix's patch for this file: shown applied on top of the PR head, its changes colored. */
+  fixPatch?: string | null;
 }) {
   const codeTheme = useCodeTheme();
   const memoKey = `${prKey(refObj)}:${path}`;
@@ -1552,6 +1579,8 @@ function FileContext({
         if (r.content !== null) {
           fileMemo.set(memoKey, r.content);
           setContent(r.content);
+        } else if (fixPatch !== null) {
+          setContent(""); // a file the fix creates
         } else setError(r.error ?? "Could not load the file.");
       },
       (c) => setError(describe(c)),
@@ -1565,10 +1594,12 @@ function FileContext({
 
   const merged = useMemo(() => {
     if (content === null) return null;
-    const head = content.split("\n");
-    if (head.length > 0 && head[head.length - 1] === "") head.pop();
-    return { head, lines: mergeWithPatch(head, patch) };
-  }, [content, patch]);
+    const base = content.split("\n");
+    if (base.length > 0 && base[base.length - 1] === "") base.pop();
+    // With a fix: the file as the fix leaves it, diffed against the PR head.
+    const head = fixPatch !== null ? applyFilePatch(base, fixPatch) : base;
+    return { head, lines: mergeWithPatch(head, fixPatch ?? patch) };
+  }, [content, patch, fixPatch]);
 
   if (error !== null) return <p className="px-3 py-4 text-xs text-destructive">{error}</p>;
   if (merged === null) return <div className="px-3 py-4"><Spinner label={`Loading ${path}…`} /></div>;
@@ -1628,7 +1659,11 @@ function FileContext({
         )}
       </div>
       <div className="flex items-center gap-3 border-t border-border px-3 py-1 text-[10px] text-muted-foreground">
-        <span>highlighted = finding · green = added in this PR · red = removed · uncolored = existing code</span>
+        <span>
+          {fixPatch !== null
+            ? "highlighted = this change · green = the fix adds · red = the fix removes · uncolored = the PR as it is"
+            : "highlighted = finding · green = added in this PR · red = removed · uncolored = existing code"}
+        </span>
         <div className="flex-1" />
         {(lo > 1 || hi < total) && (
           <button
@@ -1656,6 +1691,8 @@ function FindingContext({
   files,
   missing,
   attached = null,
+  fixPatches,
+  heading = "Where to look",
 }: {
   rpc: Rpc;
   refObj: PrRef;
@@ -1667,6 +1704,9 @@ function FindingContext({
   missing: { hint: string; busy: boolean; busyLabel: string; actionLabel: string; onAction: () => void } | null;
   /** Index into refs of the lines the review comment attaches to, if any. */
   attached?: number | null;
+  /** Per-file patches of a proposed fix: the right side shows each file with the fix applied. */
+  fixPatches?: Map<string, string>;
+  heading?: string;
 }) {
   const [index, setIndex] = useRemembered<number>(`ghpr:${prKey(refObj)}:loc:${id}`, 0);
   // When the attach target changes (picker or discussion), jump the view to it.
@@ -1680,10 +1720,11 @@ function FindingContext({
   }, [attachedKey, attached, setIndex]);
   const active = refs[Math.min(index, refs.length - 1)];
   const patch = files.find((f) => f.path === active.path)?.patch ?? null;
+  const fixPatch = fixPatches?.get(active.path) ?? null;
   return (
     <div className="flex overflow-hidden rounded-md border border-border">
       <div className="w-60 shrink-0 space-y-0.5 overflow-y-auto border-r border-border bg-card py-1.5">
-        <div className="px-3 pb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Where to look</div>
+        <div className="px-3 pb-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">{heading}</div>
         {missing !== null && (
           <div className="mx-2 mb-1.5 space-y-1.5 rounded-md border border-dashed border-border p-2 text-[11px] text-muted-foreground">
             <p>{missing.hint}</p>
@@ -1724,7 +1765,7 @@ function FindingContext({
                 </span>
               </span>
               <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">{dir}</span>
-              <span className="pl-5 text-[10px] text-muted-foreground">{changed ? "changed in this PR" : "existing file"}</span>
+              <span className="pl-5 text-[10px] text-muted-foreground">{fixPatches !== undefined ? (fixPatches.has(r.path) ? "changed by the fix" : "context") : changed ? "changed in this PR" : "existing file"}</span>
               {i === attached && (
                 <span className="ml-5 inline-flex w-fit items-center gap-1 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
                   <Icon name="MessageSquare" className="size-3" />
@@ -1762,7 +1803,7 @@ function FindingContext({
             <Icon name="ChevronDown" className="size-3.5" />
           </Button>
         </div>
-        <FileContext rpc={rpc} refObj={refObj} path={active.path} active={active} patch={patch} />
+        <FileContext key={fixPatch === null ? "pr" : "fix"} rpc={rpc} refObj={refObj} path={active.path} active={active} patch={patch} fixPatch={fixPatch} />
       </div>
     </div>
   );
@@ -1951,6 +1992,168 @@ function SuggestionPreview({
   );
 }
 
+/** Only the hunks of one file's patch (drops diff --git / --- / +++ headers). */
+function hunksOnly(p: string): string {
+  if (p.startsWith("@@")) return p;
+  const i = p.indexOf("\n@@");
+  return i < 0 ? p : p.slice(i + 1);
+}
+
+/**
+ * A proposed fix laid out like the Context tab: its changes listed on the left
+ * (one per note, or per file), the file on the right with the fix applied on top
+ * of the PR head, the changed lines colored and the note inline.
+ */
+function FixContextView({ rpc, refObj, findingId, fix, files }: { rpc: Rpc; refObj: PrRef; findingId: string; fix: Fix; files: PrFile[] }) {
+  const perFile = useMemo(() => splitPatch(fix.patch), [fix.patch]);
+  const fixPatches = useMemo(() => new Map(perFile.map((f) => [f.path, hunksOnly(f.patch)])), [perFile]);
+  const refs: FindingRef[] = useMemo(() => {
+    const fromNotes = fix.notes.filter((n) => fixPatches.has(n.path)).map((n) => ({ path: n.path, startLine: n.startLine, endLine: n.endLine, note: n.note }));
+    // Files the notes don't cover still get an entry, at their first changed line.
+    const covered = new Set(fromNotes.map((n) => n.path));
+    const rest = perFile
+      .filter((f) => !covered.has(f.path))
+      .map((f) => {
+        const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/m.exec(f.patch);
+        const start = m === null ? 1 : Number(m[1]);
+        return { path: f.path, startLine: start, endLine: start + Math.max(0, Number(m?.[2] ?? 1) - 1), note: "Changed by the fix." };
+      });
+    return [...fromNotes, ...rest];
+  }, [fix.notes, fixPatches, perFile]);
+  if (refs.length === 0) return null;
+  return <FindingContext rpc={rpc} refObj={refObj} id={`fix:${findingId}`} refs={refs} files={files} missing={null} fixPatches={fixPatches} heading="Changes in the fix" />;
+}
+
+/** Review tab bar: stage every accepted fix into the PR workspace, then commit & push them. */
+function ReviewFixBar({
+  rpc,
+  refObj,
+  detail,
+  onChanged,
+  onError,
+  onOpenWorkspace,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  detail: PrDetail;
+  onChanged: () => void;
+  onError: (m: string) => void;
+  onOpenWorkspace: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [message, setMessage] = useState("");
+  const [ws, setWs] = useState<{ staged: string[]; commitMessage: { status: string; message: string } | null; workspace: ReviewWorktree | null; integration: Integration | null } | null>(null);
+  const key = prKey(refObj);
+  const loadWs = useCallback(() => {
+    rpc.call("workspace_get", refObj).then((d) => setWs(d), () => undefined);
+  }, [rpc, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => loadWs(), [loadWs]);
+  useRealtime(CHANGED, (payload: unknown) => {
+    if ((payload as { key?: string })?.key === key) loadWs();
+  });
+  const drafted = ws?.commitMessage?.status === "ready" ? ws.commitMessage.message : null;
+  useEffect(() => {
+    if (drafted !== null && message === "") setMessage(drafted);
+  }, [drafted]); // eslint-disable-line react-hooks/exhaustive-deps
+  const fixes = detail.review.findings
+    .map((f) => ({ f, fix: detail.items[`f:${f.id}`]?.fix ?? null }))
+    .filter((x): x is { f: Finding; fix: Fix } => x.fix !== null && x.fix.status !== "failed" && x.fix.patch.trim() !== "" && x.f.status !== "dismissed");
+  if (fixes.length === 0) return null;
+  const accepted = fixes.filter((x) => x.fix.status === "ready" && (x.fix.acceptedAt ?? null) !== null);
+  const applied = fixes.filter((x) => x.fix.status === "applied" && (x.fix.pushedAt ?? null) === null);
+  const unstaged = applied.filter((x) => (x.fix.stage ?? "unstaged") === "unstaged");
+  const staged = applied.filter((x) => x.fix.stage === "staged");
+  const committed = applied.filter((x) => x.fix.stage === "committed");
+  const pushed = fixes.filter((x) => (x.fix.pushedAt ?? null) !== null);
+  const integrating = ws?.integration?.status === "running";
+  const allIn = accepted.length === 0 && unstaged.length === 0 && (staged.length > 0 || committed.length > 0);
+  const mine = detail.summary.role === "author";
+  const act = (label: string, work: () => Promise<unknown>) => {
+    setBusy(label);
+    work()
+      .then(() => {
+        onChanged();
+        loadWs();
+      })
+      .catch((c) => onError(describe(c)))
+      .finally(() => setBusy(null));
+  };
+  return (
+    <div className="space-y-2 rounded-lg border border-border bg-card px-3 py-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <Icon name="Code" className="size-4 text-muted-foreground" />
+        <span className="font-medium">Fixes</span>
+        <span className="text-muted-foreground">
+          {fixes.length} proposed · {accepted.length} accepted, not staged · {staged.length + unstaged.length} in the workspace · {committed.length} committed · {pushed.length} pushed
+        </span>
+        <div className="flex-1" />
+        {integrating ? (
+          <Spinner label="Staging accepted fixes — merging overlaps…" />
+        ) : (
+          <Button size="sm" disabled={busy !== null || accepted.length === 0} onClick={() => act("stage", () => rpc.call("integrate_start", { ref: refObj, validateAfter: false }))}>
+            {busy === "stage" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Download" className="size-3.5" />}
+            Stage {accepted.length > 0 ? accepted.length : ""} accepted fix{accepted.length === 1 ? "" : "es"}
+          </Button>
+        )}
+        {unstaged.length > 0 && (
+          <Button size="sm" variant="outline" disabled={busy !== null} onClick={() => act("stageall", () => rpc.call("workspace_stage", { ref: refObj, items: unstaged.map((x) => `f:${x.f.id}`), stage: true }))}>
+            Stage {unstaged.length} changed
+          </Button>
+        )}
+        <Button size="sm" variant={allIn ? "default" : "outline"} disabled={busy !== null || !allIn || integrating} onClick={() => setConfirm(true)}>
+          <Icon name="Send" className="size-3.5" />
+          Commit & push
+        </Button>
+        <Button size="sm" variant="ghost" onClick={onOpenWorkspace}>
+          Workspace <Icon name="ChevronRight" className="size-3" />
+        </Button>
+      </div>
+      {!allIn && (staged.length > 0 || unstaged.length > 0 || accepted.length > 0) && (
+        <p className="text-[11px] text-muted-foreground">Commit & push unlocks once every accepted fix is staged.</p>
+      )}
+      {confirm && ws?.workspace != null && (
+        <div className="space-y-2 rounded-md border border-primary/40 bg-primary/5 p-2">
+          <div>
+            {staged.length > 0 ? `Commit ${staged.length} staged fix${staged.length === 1 ? "" : "es"} and push` : "Push the committed fixes"} to{" "}
+            <span className="font-mono">{ws.workspace.headRefName}</span>
+            {mine ? "" : <span className="text-yellow-600 dark:text-yellow-400"> — {detail.author}'s branch; they'll see the commit on their PR</span>}.
+          </div>
+          {staged.length > 0 && (
+            <Textarea
+              value={message}
+              onChange={setMessage}
+              placeholder={ws.commitMessage?.status === "running" ? "Writing the commit message from the staged diff…" : "Commit message"}
+              rows={3}
+            />
+          )}
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              disabled={busy !== null || (staged.length > 0 && message.trim() === "") || ws.workspace.behind}
+              onClick={() =>
+                act("push", async () => {
+                  if (staged.length > 0) await rpc.call("workspace_commit", { ref: refObj, message: message.trim() });
+                  await rpc.call("workspace_push", refObj);
+                  setConfirm(false);
+                  setMessage("");
+                })
+              }
+            >
+              {busy === "push" ? <Icon name="Loader" className="size-3.5 animate-spin" /> : <Icon name="Send" className="size-3.5" />}
+              Yes, commit & push
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setConfirm(false)}>
+              Cancel
+            </Button>
+            {ws.workspace.behind && <span className="text-yellow-600 dark:text-yellow-400">The branch moved on GitHub — re-stage on the new head first.</span>}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function FindingCard({
   rpc,
   refObj,
@@ -2124,7 +2327,7 @@ function FindingCard({
                       </div>
                     )}
                     {code !== null ? (
-                      <FixFiles patch={code.patch} notes={code.notes} storageKey={`ghpr:${prKey(refObj)}:findingfix:${finding.id}`} />
+                      <FixContextView rpc={rpc} refObj={refObj} findingId={finding.id} fix={code} files={files} />
                     ) : suggesting || state.fix?.status === "pending" ? (
                       <div className="rounded-md border border-dashed border-border px-3 py-6 text-center">
                         <Spinner label="Writing the fix as code — the changed files with a note on each change…" />
@@ -2155,6 +2358,26 @@ function FindingCard({
                   <p className="text-[11px] text-muted-foreground">The suggested lines aren't in the PR diff, so it can't be a GitHub suggestion; the comment describes the fix.</p>
                 ))}
               <div className="flex flex-wrap items-center gap-2">
+                {state.fix !== null && state.fix.status === "ready" && state.fix.patch.trim() !== "" &&
+                  ((state.fix.acceptedAt ?? null) !== null ? (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 border-green-600/50 text-xs text-green-700 dark:text-green-400"
+                      onClick={() => rpc.call("fix_accept", { ref: refObj, item, accepted: false }).then(onChanged, (c) => onError(describe(c)))}
+                    >
+                      <Icon name="Check" className="size-3.5" /> Accepted — undo
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      className="h-7 text-xs"
+                      onClick={() => rpc.call("fix_accept", { ref: refObj, item, accepted: true }).then(onChanged, (c) => onError(describe(c)))}
+                    >
+                      <Icon name="Check" className="size-3.5" /> Accept fix
+                    </Button>
+                  ))}
+                {state.fix?.status === "applied" && <StageChip stage={(state.fix.pushedAt ?? null) !== null ? "pushed" : (state.fix.stage ?? "unstaged")} />}
                 <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onDiscuss(item, where)}>
                   <Icon name="MessagesSquare" className="size-3.5" />
                   {state.discussThreadId !== null ? "Revise in discussion" : "Discuss the fix"}
@@ -3655,6 +3878,9 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
             <div className="rounded-lg border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
               No findings — the review came back clean.
             </div>
+          )}
+          {detail.review.findings.length > 0 && (
+            <ReviewFixBar rpc={rpc} refObj={refObj} detail={detail} onChanged={load} onError={onError} onOpenWorkspace={() => setTab("workspace")} />
           )}
           {detail.review.findings.length > 0 && (
             <FindingPager
