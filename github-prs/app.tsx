@@ -1884,6 +1884,73 @@ function FindingPager({
 }
 
 /** One finding of a plugin-run review round: triage, discuss, edit, post. */
+/** The suggested replacement as a small before → after diff on the head-side file. */
+function SuggestionPreview({
+  rpc,
+  refObj,
+  suggestion,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  suggestion: { path: string; startLine: number; endLine: number; replacement: string };
+}) {
+  const codeTheme = useCodeTheme();
+  const memoKey = `${prKey(refObj)}:${suggestion.path}`;
+  const [content, setContent] = useState<string | null>(() => fileMemo.get(memoKey) ?? null);
+  useEffect(() => {
+    if (fileMemo.has(memoKey)) {
+      setContent(fileMemo.get(memoKey) ?? null);
+      return;
+    }
+    rpc.call("files_at_head", { ref: refObj, paths: [suggestion.path] }).then(
+      (r) => {
+        const c = r.files[suggestion.path] ?? null;
+        if (c !== null) fileMemo.set(memoKey, c);
+        setContent(c);
+      },
+      () => undefined,
+    );
+  }, [memoKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  const patch = useMemo(() => {
+    if (content === null) return null;
+    const lines = content.split("\n");
+    const ctx = 2;
+    const from = Math.max(1, suggestion.startLine - ctx);
+    const to = Math.min(lines.length, suggestion.endLine + ctx);
+    const before = lines.slice(suggestion.startLine - 1, suggestion.endLine);
+    const after = suggestion.replacement.replace(/\n+$/, "").split("\n");
+    const head = lines.slice(from - 1, suggestion.startLine - 1);
+    const tail = lines.slice(suggestion.endLine, to);
+    const body = [...head.map((l) => ` ${l}`), ...before.map((l) => `-${l}`), ...after.map((l) => `+${l}`), ...tail.map((l) => ` ${l}`)];
+    const oldN = head.length + before.length + tail.length;
+    const newN = head.length + after.length + tail.length;
+    return `diff --git a/${suggestion.path} b/${suggestion.path}\n--- a/${suggestion.path}\n+++ b/${suggestion.path}\n@@ -${from},${oldN} +${from},${newN} @@\n${body.join("\n")}\n`;
+  }, [content, suggestion]);
+  if (patch === null) return <Spinner label="Loading the lines it changes…" />;
+  return (
+    <div className="overflow-hidden rounded-md border border-border">
+      <div className="border-b border-border bg-muted/40 px-2 py-1 font-mono text-[11px] text-muted-foreground">
+        {suggestion.path}:{suggestion.startLine}
+        {suggestion.endLine !== suggestion.startLine ? `–${suggestion.endLine}` : ""} · suggested change
+      </div>
+      <RenderBoundary fallback={<pre className="overflow-x-auto p-2 font-mono text-[11px]">{suggestion.replacement}</pre>}>
+        <PatchDiff<undefined, undefined>
+          patch={patch}
+          options={{
+            theme: codeTheme.name as never,
+            themeType: codeTheme.mode,
+            diffStyle: "unified",
+            disableFileHeader: true,
+            overflow: "wrap",
+            hunkSeparators: "simple",
+            unsafeCSS: HIDE_SEPARATORS,
+          }}
+        />
+      </RenderBoundary>
+    </div>
+  );
+}
+
 function FindingCard({
   rpc,
   refObj,
@@ -1892,6 +1959,8 @@ function FindingCard({
   files,
   locating,
   onLocate,
+  suggesting,
+  onSuggest,
   onChanged,
   onError,
   onDiscuss,
@@ -1905,6 +1974,8 @@ function FindingCard({
   files: PrFile[];
   locating: boolean;
   onLocate: () => void;
+  suggesting: boolean;
+  onSuggest: () => void;
   onChanged: () => void;
   onError: (message: string) => void;
   onDiscuss: (item: string, label: string) => void;
@@ -1944,9 +2015,18 @@ function FindingCard({
       .then(onChanged, (c) => onError(describe(c)));
   };
   const posted = finding.posted;
-  const moving = posted !== null && !sameLoc(posted, locations[chosen]);
   const postedText = posted === null ? null : posted.mode === "inline" ? posted.body : posted.body.split("\n").slice(2).join("\n");
-  const edited = posted !== null && (moving || text.trim() !== (postedText ?? "").trim());
+  // A one-click GitHub suggestion goes in a ```suggestion block and must attach to exactly the lines it replaces.
+  const sug = finding.suggestion ?? null;
+  const sugInline = sug !== null && commentTarget(files, { path: sug.path, startLine: sug.startLine, endLine: sug.endLine }).mode === "inline";
+  const [withSuggestion, setWithSuggestion] = useRemembered<boolean>(`ghpr:${prKey(refObj)}:sug:${finding.id}`, true);
+  const useSug = sug !== null && sugInline && withSuggestion;
+  const outBody = useSug ? `${text.trim()}\n\n\`\`\`suggestion\n${sug.replacement.replace(/\n+$/, "")}\n\`\`\`` : text;
+  const outTarget = useSug
+    ? { path: sug.path, startLine: sug.startLine, endLine: sug.endLine }
+    : { path: locations[chosen].path, startLine: locations[chosen].startLine, endLine: locations[chosen].endLine };
+  const moving = posted !== null && !sameLoc(posted, outTarget);
+  const edited = posted !== null && (moving || outBody.trim() !== (postedText ?? "").trim());
   const [postedWhere, setPostedWhere] = useState<string | null>(null);
   const act = (work: () => Promise<unknown>) => {
     setBusy(true);
@@ -1978,6 +2058,37 @@ function FindingCard({
           )}
           {postedWhere !== null && <p className="text-[11px] text-green-600 dark:text-green-400">Posted {postedWhere}.</p>}
           <Markdown content={finding.body} className="text-sm" />
+          <div className="space-y-2 rounded-md border border-green-600/30 bg-green-600/5 px-3 py-2">
+            <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-green-700 dark:text-green-400">
+              <Icon name="Check" className="size-3" />
+              Proposed fix
+            </div>
+            {(finding.fix ?? null) !== null ? (
+              <Markdown content={finding.fix ?? ""} className="text-sm" />
+            ) : (
+              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                <span>This finding predates proposed fixes.</span>
+                <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={suggesting} onClick={onSuggest}>
+                  {suggesting ? <Icon name="Loader" className="size-3 animate-spin" /> : <Icon name="Bot" className="size-3" />}
+                  {suggesting ? "Proposing fixes…" : "Propose fixes"}
+                </Button>
+              </div>
+            )}
+            {sug !== null && (
+              <>
+                <SuggestionPreview rpc={rpc} refObj={refObj} suggestion={sug} />
+                {sugInline ? (
+                  <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <input type="checkbox" checked={withSuggestion} onChange={(e) => setWithSuggestion(e.target.checked)} />
+                    Post as a one-click GitHub suggestion (attaches to lines {sug.startLine}
+                    {sug.endLine !== sug.startLine ? `–${sug.endLine}` : ""} of {sug.path.split("/").pop()})
+                  </label>
+                ) : (
+                  <p className="text-[11px] text-muted-foreground">These lines aren't in the PR diff, so it can't be a GitHub suggestion; the fix is described in the comment.</p>
+                )}
+              </>
+            )}
+          </div>
           <FindingContext
             rpc={rpc}
             refObj={refObj}
@@ -2037,7 +2148,9 @@ function FindingCard({
                 </select>
               </div>
               <p className="text-[11px] text-muted-foreground">
-                {posted === null
+                {useSug
+                  ? `Posts as a GitHub suggestion on the lines it replaces (${sug.path.split("/").pop()}:${sug.startLine}${sug.endLine !== sug.startLine ? `–${sug.endLine}` : ""}); untick it above to attach elsewhere.`
+                  : posted === null
                   ? `Posts ${describeTarget(targets[chosen])}.`
                   : moving
                     ? `Update moves it: deletes the comment on GitHub and reposts ${describeTarget(targets[chosen])}.`
@@ -2099,8 +2212,8 @@ function FindingCard({
                           .call("finding_update_posted", {
                             ref: refObj,
                             findingId: finding.id,
-                            body: text,
-                            target: { path: locations[chosen].path, startLine: locations[chosen].startLine, endLine: locations[chosen].endLine },
+                            body: outBody,
+                            target: outTarget,
                           })
                           .then((r) => setPostedWhere(r.where)),
                       )
@@ -2119,12 +2232,8 @@ function FindingCard({
                         .call("finding_post", {
                           ref: refObj,
                           findingId: finding.id,
-                          body: text,
-                          target: {
-                            path: locations[chosen].path,
-                            startLine: locations[chosen].startLine,
-                            endLine: locations[chosen].endLine,
-                          },
+                          body: outBody,
+                          target: outTarget,
                         })
                         .then((r) => setPostedWhere(r.where)),
                     )
@@ -3505,6 +3614,10 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                   locating={detail.review.locating}
                   onLocate={() => {
                     rpc.call("finding_locate", refObj).then(load, (c) => onError(describe(c)));
+                  }}
+                  suggesting={detail.review.suggesting ?? false}
+                  onSuggest={() => {
+                    rpc.call("suggest_start", refObj).then(load, (c) => onError(describe(c)));
                   }}
                   onChanged={load}
                   onError={onError}

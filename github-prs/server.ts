@@ -151,6 +151,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ url: z.string(), where: z.string() }),
   },
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
+  suggest_start: { input: prRefSchema, output: reviewStateSchema },
   discuss_sync: { input: z.object({ ref: prRefSchema, item: z.string() }), output: itemStateSchema },
   finding_set_target: {
     input: z.object({
@@ -1557,7 +1558,7 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
         ? `Open by walking through the finding: the relevant code (read it at the PR head named above; \`gh pr diff ${detail.summary.number} --repo ${ref.owner}/${ref.repo}\` gives the changed lines), how confident you are the finding is real, what the counter-arguments are, and how severe it actually is. Keep the opening under ~300 words, specific, with file:line references.`
         : `Open by explaining the comment: what the reviewer is asking for, the relevant code (read it at the PR head named above), whether the comment is right, and the realistic options with their trade-offs. Keep the opening under ~300 words, specific, with file:line references.`,
       isFinding
-        ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_update_finding (item ${JSON.stringify(item)}, "comment") — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). When the discussion changes where the comment belongs, also pass "target" { path, startLine, endLine } (head-side lines in the PR diff); when it changes how serious the finding is or what it is about, update priority, severity, title, explanation, or refs too. Changes land on the finding card, where the reviewer edits and posts it (or updates the already-posted comment); never post to GitHub yourself, and never edit files.`
+        ? `Then discuss: answer follow-up questions and take the reviewer's own ideas seriously. When the reviewer asks for the comment to be drafted, publish it with ghpr_update_finding (item ${JSON.stringify(item)}, "comment") — a concise review comment in the reviewer's voice (direct, specific, question when unsure, "[nit]" prefix for nits). When the discussion changes where the comment belongs, also pass "target" { path, startLine, endLine } (head-side lines in the PR diff); when it changes how serious the finding is or what it is about, update priority, severity, title, explanation, or refs too; when it changes the proposed fix, update "fix" (and "suggestion" — exact replacement lines for a local fix in the diff, or null). Changes land on the finding card, where the reviewer edits and posts it (or updates the already-posted comment); never post to GitHub yourself, and never edit files.`
         : `Then discuss: answer follow-up questions and take the author's own ideas seriously. When the author asks for a reply draft, publish it with ghpr_publish_draft (item ${JSON.stringify(item)}) — written in PAST TENSE as posted after the comment was addressed (what was right or wrong about it and what was done), never promising future work. It lands in the comment's reply box in the PR panel, where the author edits and posts it; never post to GitHub yourself. When the author asks for a proposed code change — or asks you to revise the fix already shown on the card — publish a unified diff with ghpr_publish_fix (item ${JSON.stringify(item)}), generated against and verified with \`git apply --check\` in the PR workspace named above (a diff --git line per file), with "notes" — one inline note per meaningful change on the new side of the patch saying what it does and why; publishing replaces the card's current proposed fix. Never copy the repo elsewhere to try things. Only edit files directly — and then only in the PR workspace — when the author explicitly asks you to in this conversation.`,
     ].join("\n\n");
     const threadId = await spawnWorker(`Discuss: ${key} ${isFinding ? "finding" : item.startsWith("ic:") ? "comment" : "thread"}`, prompt, {
@@ -1613,7 +1614,7 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
 - refs: 1–5 code locations the reviewer must look at to understand the finding, each { path, startLine, endLine, note }, with line numbers in the file AS OF THE PR HEAD (check with \`gh api repos/${ref.owner}/${ref.repo}/contents/<path>?ref=${detail.summary.headRefName} -H "Accept: application/vnd.github.raw"\` when unsure). First the exact lines where the issue is; then the related context — e.g. for a column-width bug, the migration defining the column AND the code that writes it; for a race, both sides. Keep each range tight (1–15 lines). "note" is a one-or-two-sentence inline annotation saying what to see at that spot, written like a code-review comment on those lines.`,
       guidance.trim() === "" ? null : `Guidance from the reviewer for this round: ${guidance.trim()}`,
       reviewInstructions.trim() === "" ? null : `Standing review instructions: ${reviewInstructions.trim()}`,
-      `Publish with ONE ghpr_report_findings call — the PR panel, NOT ReportFindings or prose (an empty list is a valid, good result). For each finding also give: path and the head-side line from the diff; a short title; an explanation for the reviewer (why it's a problem, with evidence); and "comment" — the review comment ready to post, in the reviewer's voice: direct, specific, concise, phrased as a question when confidence is "plausible". After the tool call reply here with one line and stop; the reviewer triages everything in the PR panel.`,
+      `Publish with ONE ghpr_report_findings call — the PR panel, NOT ReportFindings or prose (an empty list is a valid, good result). For each finding also give: path and the head-side line from the diff; a short title; an explanation for the reviewer (why it's a problem, with evidence); "fix" — the proposed fix, concrete enough to act on: what to change, where, and how (1–4 sentences, or a short code snippet in a fenced block), the smallest change that resolves it, verified against the surrounding code (names, types, and callers that exist); "suggestion" — ONLY when the fix is a local edit of a few consecutive lines that are in the PR diff on the head side: { path, startLine, endLine, replacement } where replacement is the exact new text for lines startLine..endLine (whole lines, indentation preserved, no fence) so GitHub can apply it in one click, otherwise null; and "comment" — the review comment ready to post, in the reviewer's voice: direct, specific, concise, phrased as a question when confidence is "plausible", that states the problem AND the proposed fix (e.g. ending "Suggest: …"; leave the code itself to the suggestion when there is one). After the tool call reply here with one line and stop; the reviewer triages everything in the PR panel.`,
     ]
       .filter((x): x is string => x !== null)
       .join("\n\n");
@@ -1751,6 +1752,43 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
     } catch (cause) {
       await mutateReview(ref, (r) => {
         r.locating = false;
+      });
+      throw cause;
+    }
+    return (await readState(ref)).review ?? emptyReview();
+  }
+
+  /** Propose a fix for every open finding that doesn't have one yet (findings from before fixes existed). */
+  async function startSuggest(ref: PrRef): Promise<ReviewState> {
+    const detail = await getDetail(ref);
+    const key = prKey(ref);
+    const missing = detail.review.findings.filter((f) => (f.fix ?? null) === null && f.status !== "dismissed");
+    if (missing.length === 0 || detail.review.suggesting === true) return detail.review;
+    const list = missing
+      .map(
+        (f) =>
+          `- findingId ${JSON.stringify(f.id)}: [${f.priority}] ${f.title} — at ${f.path}${f.line === null ? "" : `:${f.line}`}\n  ${f.body.replace(/\s+/g, " ").slice(0, 1500)}`,
+      )
+      .join("\n");
+    const worktree = await ensureWorktree(ref, detail.summary);
+    const prompt = [
+      `Propose the fix for each review finding below on GitHub PR ${key}. The reviewer wants each comment to say what to do about the problem, not only point it out.`,
+      prContextText(detail, worktree),
+      `Findings:\n${list}`,
+      `For each one: "fix" — concrete enough to act on: what to change, where, and how (1–4 sentences, or a short fenced code snippet), the smallest change that resolves it, checked against the real code (names, types, callers). "suggestion" — ONLY when the fix is a local edit of a few consecutive lines that are in the PR diff on the head side: { path, startLine, endLine, replacement } with the exact new text for those whole lines (indentation preserved, no fence), so it can be posted as a one-click GitHub suggestion; otherwise null. If on reflection a finding isn't a real problem, say so in "fix" instead of inventing a change.`,
+      `Publish all of them with ONE ghpr_set_finding_fixes call, reply here with one line, and stop. Never edit files or post to GitHub.`,
+    ].join("\n\n");
+    await mutateReview(ref, (r) => {
+      r.suggesting = true;
+    });
+    try {
+      const threadId = await spawnWorker(`Propose fixes: ${key}`, prompt, { ghprKind: "suggest", ghprPr: key });
+      await mutateReview(ref, (r) => {
+        r.suggestThreadId = threadId;
+      });
+    } catch (cause) {
+      await mutateReview(ref, (r) => {
+        r.suggesting = false;
       });
       throw cause;
     }
@@ -2006,6 +2044,8 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
       severity: z.enum(SEVERITIES).optional(),
       title: z.string().min(1).max(200).optional(),
       explanation: z.string().min(1).max(8000).optional(),
+      fix: z.string().min(1).max(6000).optional(),
+      suggestion: z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), replacement: z.string().max(8000) }).nullable().optional(),
       refs: z.array(z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), note: z.string().min(1).max(2000) })).max(6).optional(),
     }),
     async execute(input, { threadId }) {
@@ -2024,6 +2064,8 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
           if (input.severity !== undefined) f.severity = input.severity;
           if (input.title !== undefined) f.title = input.title;
           if (input.explanation !== undefined) f.body = input.explanation;
+          if (input.fix !== undefined) f.fix = input.fix;
+          if (input.suggestion !== undefined) f.suggestion = input.suggestion === null ? null : { ...input.suggestion, endLine: Math.max(input.suggestion.endLine, input.suggestion.startLine) };
           if (input.refs !== undefined) f.refs = input.refs.map((x) => ({ ...x, endLine: Math.max(x.endLine, x.startLine) }));
           return true;
         });
@@ -2301,6 +2343,8 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
               .default([]),
             title: z.string().min(1).max(200),
             explanation: z.string().min(1).max(8000),
+            fix: z.string().min(1).max(6000),
+            suggestion: z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), replacement: z.string().max(8000) }).nullable().default(null),
             comment: z.string().min(1).max(8000),
           }),
         )
@@ -2353,6 +2397,8 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
           refs: f.refs.map((r) => ({ ...r, endLine: Math.max(r.endLine, r.startLine) })),
           title: f.title,
           body: f.explanation,
+          fix: f.fix,
+          suggestion: f.suggestion === null ? null : { ...f.suggestion, endLine: Math.max(f.suggestion.endLine, f.suggestion.startLine) },
           status: "open" as const,
           postedAt: null,
           target: null,
@@ -2365,7 +2411,7 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
             const n = added.find((f) => f.id === x.id);
             return n === undefined
               ? x
-              : { ...x, line: n.line, severity: n.severity, priority: n.priority, confidence: n.confidence, scenario: n.scenario, refs: n.refs, title: n.title, body: n.body };
+              : { ...x, line: n.line, severity: n.severity, priority: n.priority, confidence: n.confidence, scenario: n.scenario, refs: n.refs, title: n.title, body: n.body, fix: n.fix, suggestion: n.suggestion };
           });
           r.findings = [...r.findings, ...fresh];
           r.status = "done";
@@ -2509,6 +2555,40 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
           enqueueDiscussions(ref, ordered.map((x) => x.item));
         }
         return `Ranked ${items.length} comment(s) in the PR panel.`;
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "ghpr_set_finding_fixes",
+    description: "Set the proposed fix (and, for a local edit in the diff, an exact suggestion) for review findings on the PR this thread is working on.",
+    presentation: { label: { pending: "Proposing fixes", completed: "Proposed fixes" } },
+    parameters: z.object({
+      items: z
+        .array(z.object({ findingId: z.string(), fix: z.string().min(1).max(6000), suggestion: z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), replacement: z.string().max(8000) }).nullable().default(null) }))
+        .min(1)
+        .max(30),
+    }),
+    async execute({ items }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        const updated = await mutateReview(ref, (r) => {
+          let n = 0;
+          for (const it of items) {
+            const f = r.findings.find((x) => x.id === it.findingId);
+            if (f === undefined) continue;
+            f.fix = it.fix;
+            f.suggestion = it.suggestion === null ? null : { ...it.suggestion, endLine: Math.max(it.suggestion.endLine, it.suggestion.startLine) };
+            n++;
+          }
+          r.suggesting = false;
+          return n;
+        });
+        return `Set fixes for ${updated} finding(s).`;
       } catch (cause) {
         return toolError(describe(cause));
       }
@@ -2667,6 +2747,13 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
           "You are a read-only worker building a ground-up walkthrough of one PR. Publish it with one ghpr_publish_walkthrough call; never edit files, never run git write commands, never post to GitHub.",
       };
     }
+    if (kind === "suggest") {
+      return {
+        tools: ["ghpr_set_finding_fixes"],
+        skills: [],
+        instructions: "You propose fixes for review findings and publish them with one ghpr_set_finding_fixes call. Read-only: never edit files or post to GitHub.",
+      };
+    }
     if (kind === "risk") {
       return {
         tools: ["ghpr_set_risk"],
@@ -2740,6 +2827,13 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
           a.status = "failed";
           a.error = "The analysis worker finished without publishing. Run it again.";
         });
+      }
+      return;
+    }
+    if (kind === "suggest") {
+      const review = (await readState(ref)).review;
+      if (review?.suggesting === true && review.suggestThreadId === threadId) {
+        await mutateReview(ref, (r) => void (r.suggesting = false));
       }
       return;
     }
@@ -3789,6 +3883,7 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
       }),
     finding_post: ({ ref, findingId, body, target }) => postFinding(ref, findingId, body, target),
     walkthrough_start: (ref) => startWalkthrough(ref),
+    suggest_start: (ref) => startSuggest(ref),
     discuss_sync: ({ ref, item }) => syncFromDiscussion(ref, item),
     finding_set_target: async ({ ref, findingId, target }) => {
       await mutateReview(ref, (r) => {

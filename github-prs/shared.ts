@@ -296,6 +296,16 @@ export const findingSchema = z.object({
   body: z.string(),
   status: z.enum(["open", "posted", "dismissed"]),
   postedAt: z.string().nullable(),
+  /** The proposed fix, for you and the comment (markdown); null on older findings. */
+  fix: z.string().nullable().default(null),
+  /**
+   * Exact replacement for consecutive head-side lines, when the fix is that
+   * local — posted as a GitHub suggestion the author applies in one click.
+   */
+  suggestion: z
+    .object({ path: z.string(), startLine: z.number(), endLine: z.number(), replacement: z.string() })
+    .nullable()
+    .default(null),
   /** Where the comment attaches when posted; null = the best inline location among refs. */
   target: z.object({ path: z.string(), startLine: z.number(), endLine: z.number() }).nullable().default(null),
   /** The GitHub comment this finding was posted as, so it can be edited or moved. */
@@ -328,6 +338,9 @@ export const reviewStateSchema = z.object({
   /** A worker is filling in "where to look" locations for findings that lack them. */
   locating: z.boolean().default(false),
   locateThreadId: z.string().nullable().default(null),
+  /** A worker is proposing fixes for findings that lack one. */
+  suggesting: z.boolean().default(false),
+  suggestThreadId: z.string().nullable().default(null),
 });
 export type ReviewState = z.infer<typeof reviewStateSchema>;
 
@@ -342,6 +355,8 @@ export const emptyReview = (): ReviewState => ({
   model: null,
   locating: false,
   locateThreadId: null,
+  suggesting: false,
+  suggestThreadId: null,
 });
 
 // ---- walkthrough: ground-up guided tour of the PR ----
