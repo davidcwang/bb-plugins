@@ -1549,11 +1549,14 @@ function FileContext({
   active,
   patch,
   fixPatch = null,
+  notes,
 }: {
   rpc: Rpc;
   refObj: PrRef;
   path: string;
   active: FindingRef;
+  /** Several inline notes instead of the single active one (a fix's notes for this file). */
+  notes?: Array<{ startLine: number; endLine: number; note: string }>;
   /** This PR's unified patch for the file, if it changed. */
   patch: string | null;
   /** A proposed fix's patch for this file: shown applied on top of the PR head, its changes colored. */
@@ -1627,17 +1630,23 @@ function FileContext({
         )}
         {windowPatch !== null && (
           <RenderBoundary key={windowPatch} fallback={<pre className="overflow-x-auto p-2 font-mono text-[11px]">{windowPatch}</pre>}>
-          <PatchDiff<string, undefined>
+          <PatchDiff<{ note: string; label: string }, undefined>
             patch={windowPatch}
-            selectedLines={{ start, end, side: "additions" }}
-            lineAnnotations={[{ side: "additions", lineNumber: end, metadata: active.note }]}
+            selectedLines={notes === undefined ? { start, end, side: "additions" } : undefined}
+            lineAnnotations={(notes ?? [{ startLine: start, endLine: end, note: active.note }])
+              .filter((n) => n.note.trim() !== "")
+              .map((n) => ({
+                side: "additions" as const,
+                lineNumber: Math.min(Math.max(n.endLine, n.startLine), total),
+                metadata: { note: n.note, label: n.startLine === n.endLine ? `line ${n.startLine}` : `lines ${n.startLine}–${n.endLine}` },
+              }))}
             renderAnnotation={(a) => (
               <div className="mx-2 my-1.5 whitespace-normal break-words rounded-md border border-yellow-500/60 bg-card px-3 py-2 font-sans text-xs leading-relaxed text-foreground">
                 <div className="mb-0.5 flex items-center gap-1 text-[10px] text-muted-foreground">
                   <Icon name="MessageSquare" className="size-3" />
-                  {start === end ? `line ${start}` : `lines ${start}–${end}`}
+                  {a.metadata.label}
                 </div>
-                {a.metadata}
+                {a.metadata.note}
               </div>
             )}
             options={{
@@ -1692,6 +1701,7 @@ function FindingContext({
   missing,
   attached = null,
   fixPatches,
+  notesByPath,
   heading = "Where to look",
 }: {
   rpc: Rpc;
@@ -1706,6 +1716,8 @@ function FindingContext({
   attached?: number | null;
   /** Per-file patches of a proposed fix: the right side shows each file with the fix applied. */
   fixPatches?: Map<string, string>;
+  /** Per-file inline notes (all shown at once) instead of each location's single note. */
+  notesByPath?: Map<string, Array<{ startLine: number; endLine: number; note: string }>>;
   heading?: string;
 }) {
   const [index, setIndex] = useRemembered<number>(`ghpr:${prKey(refObj)}:loc:${id}`, 0);
@@ -1765,7 +1777,7 @@ function FindingContext({
                 </span>
               </span>
               <span className="truncate pl-5 font-mono text-[10px] text-muted-foreground">{dir}</span>
-              <span className="pl-5 text-[10px] text-muted-foreground">{fixPatches !== undefined ? (fixPatches.has(r.path) ? "changed by the fix" : "context") : changed ? "changed in this PR" : "existing file"}</span>
+              <span className="pl-5 text-[10px] text-muted-foreground">{fixPatches !== undefined ? (fixPatches.has(r.path) ? r.note : "context") : changed ? "changed in this PR" : "existing file"}</span>
               {i === attached && (
                 <span className="ml-5 inline-flex w-fit items-center gap-1 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-medium text-primary">
                   <Icon name="MessageSquare" className="size-3" />
@@ -1803,7 +1815,16 @@ function FindingContext({
             <Icon name="ChevronDown" className="size-3.5" />
           </Button>
         </div>
-        <FileContext key={fixPatch === null ? "pr" : "fix"} rpc={rpc} refObj={refObj} path={active.path} active={active} patch={patch} fixPatch={fixPatch} />
+        <FileContext
+          key={fixPatch === null ? "pr" : "fix"}
+          rpc={rpc}
+          refObj={refObj}
+          path={active.path}
+          active={active}
+          patch={patch}
+          fixPatch={fixPatch}
+          notes={notesByPath?.get(active.path)}
+        />
       </div>
     </div>
   );
@@ -2007,21 +2028,53 @@ function hunksOnly(p: string): string {
 function FixContextView({ rpc, refObj, findingId, fix, files }: { rpc: Rpc; refObj: PrRef; findingId: string; fix: Fix; files: PrFile[] }) {
   const perFile = useMemo(() => splitPatch(fix.patch), [fix.patch]);
   const fixPatches = useMemo(() => new Map(perFile.map((f) => [f.path, hunksOnly(f.patch)])), [perFile]);
-  const refs: FindingRef[] = useMemo(() => {
-    const fromNotes = fix.notes.filter((n) => fixPatches.has(n.path)).map((n) => ({ path: n.path, startLine: n.startLine, endLine: n.endLine, note: n.note }));
-    // Files the notes don't cover still get an entry, at their first changed line.
-    const covered = new Set(fromNotes.map((n) => n.path));
-    const rest = perFile
-      .filter((f) => !covered.has(f.path))
-      .map((f) => {
-        const m = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/m.exec(f.patch);
-        const start = m === null ? 1 : Number(m[1]);
-        return { path: f.path, startLine: start, endLine: start + Math.max(0, Number(m?.[2] ?? 1) - 1), note: "Changed by the fix." };
-      });
-    return [...fromNotes, ...rest];
-  }, [fix.notes, fixPatches, perFile]);
+  // One entry per changed file, spanning its hunks; the right side shows that file's whole diff with every note.
+  const refs: FindingRef[] = useMemo(
+    () =>
+      perFile.map((f) => {
+        let lo = Infinity;
+        let hi = 0;
+        let add = 0;
+        let del = 0;
+        for (const m of f.patch.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
+          const start = Number(m[1]);
+          const count = m[2] === undefined ? 1 : Number(m[2]);
+          lo = Math.min(lo, Math.max(1, start));
+          hi = Math.max(hi, start + Math.max(count, 1) - 1);
+        }
+        for (const l of f.patch.split("\n")) {
+          if (l.startsWith("+") && !l.startsWith("+++")) add++;
+          else if (l.startsWith("-") && !l.startsWith("---")) del++;
+        }
+        const n = fix.notes.filter((x) => x.path === f.path).length;
+        return {
+          path: f.path,
+          startLine: lo === Infinity ? 1 : lo,
+          endLine: Math.max(hi, lo === Infinity ? 1 : lo),
+          note: `+${add} −${del}${n > 0 ? ` · ${n} note${n === 1 ? "" : "s"}` : ""}`,
+        };
+      }),
+    [perFile, fix.notes],
+  );
+  const notesByPath = useMemo(() => {
+    const m = new Map<string, Array<{ startLine: number; endLine: number; note: string }>>();
+    for (const f of perFile) m.set(f.path, fix.notes.filter((x) => x.path === f.path));
+    return m;
+  }, [perFile, fix.notes]);
   if (refs.length === 0) return null;
-  return <FindingContext rpc={rpc} refObj={refObj} id={`fix:${findingId}`} refs={refs} files={files} missing={null} fixPatches={fixPatches} heading="Changes in the fix" />;
+  return (
+    <FindingContext
+      rpc={rpc}
+      refObj={refObj}
+      id={`fix:${findingId}`}
+      refs={refs}
+      files={files}
+      missing={null}
+      fixPatches={fixPatches}
+      notesByPath={notesByPath}
+      heading="Files changed by the fix"
+    />
+  );
 }
 
 /** Review tab bar: stage every accepted fix into the PR workspace, then commit & push them. */
