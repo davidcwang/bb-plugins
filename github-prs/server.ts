@@ -3036,10 +3036,14 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
     const worktree = await requireWorktree(ref, detail.summary);
     assertNoMerge(worktree);
     const dir = worktree.path;
+    const stagedBefore = new Set(stagedPaths(worktree));
     const file = join(tmpdir(), `ghpr-${randomUUID()}.patch`);
     await writeFile(file, fix.patch.endsWith("\n") ? fix.patch : `${fix.patch}\n`, "utf8");
     try {
       await git(dir, ["apply", "--3way", "--whitespace=nowarn", file]);
+      // --3way stages what it applies; leave this fix's files unstaged so staging stays your step.
+      const mine = patchFiles(fix.patch).filter((p) => !stagedBefore.has(p));
+      if (mine.length > 0) await git(dir, ["restore", "--staged", "--", ...mine]).catch(() => undefined);
     } catch (cause) {
       await unlink(file).catch(() => undefined);
       await recheckFixes(ref);

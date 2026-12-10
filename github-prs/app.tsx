@@ -2207,6 +2207,215 @@ function ReviewFixBar({
   );
 }
 
+const autoCodeRequested = new Set<string>();
+
+/**
+ * The fix's path to the PR branch, one button per step: make the changes in the
+ * PR workspace → stage them → commit (message written from the staged diff) → push.
+ */
+function FixPipeline({
+  rpc,
+  refObj,
+  item,
+  fix,
+  branchOwner,
+  mine,
+  onChanged,
+  onError,
+}: {
+  rpc: Rpc;
+  refObj: PrRef;
+  item: string;
+  fix: Fix;
+  branchOwner: string;
+  mine: boolean;
+  onChanged: () => void;
+  onError: (m: string) => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [ws, setWs] = useState<{ staged: string[]; workspace: ReviewWorktree | null; commitMessage: { status: string; message: string } | null } | null>(null);
+  const [message, setMessage] = useState("");
+  const [committing, setCommitting] = useState(false);
+  const [confirmPush, setConfirmPush] = useState(false);
+  const [done, setDone] = useState<string | null>(null);
+  const key = prKey(refObj);
+  const loadWs = useCallback(() => {
+    rpc.call("workspace_get", refObj).then((d) => setWs(d), () => undefined);
+  }, [rpc, key]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => loadWs(), [loadWs]);
+  useRealtime(CHANGED, (payload: unknown) => {
+    if ((payload as { key?: string })?.key === key) loadWs();
+  });
+  const drafted = ws?.commitMessage?.status === "ready" ? ws.commitMessage.message : null;
+  useEffect(() => {
+    if (drafted !== null) setMessage(drafted);
+  }, [drafted]);
+  const act = (label: string, work: () => Promise<unknown>) => {
+    setBusy(label);
+    setDone(null);
+    work()
+      .then(() => {
+        onChanged();
+        loadWs();
+      })
+      .catch((c) => onError(describe(c)))
+      .finally(() => setBusy(null));
+  };
+  const pushed = (fix.pushedAt ?? null) !== null;
+  const stage = pushed ? "pushed" : fix.status === "applied" ? (fix.stage ?? "unstaged") : "proposed";
+  const branch = ws?.workspace?.headRefName ?? "the PR branch";
+  const ahead = ws?.workspace?.ahead ?? 0;
+  const stagedCount = ws?.staged.length ?? 0;
+  const steps: Array<{ id: string; label: string; done: boolean; current: boolean }> = [
+    { id: "apply", label: "Make the changes", done: stage !== "proposed", current: stage === "proposed" },
+    { id: "stage", label: "Stage", done: stage === "staged" || stage === "committed" || stage === "pushed", current: stage === "unstaged" },
+    { id: "commit", label: "Commit", done: stage === "committed" || stage === "pushed", current: stage === "staged" },
+    { id: "push", label: "Push", done: stage === "pushed", current: stage === "committed" },
+  ];
+  const spin = (id: string) => (busy === id ? <Icon name="Loader" className="size-3.5 animate-spin" /> : null);
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-card px-3 py-2">
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        {steps.map((st, i) => (
+          <span key={st.id} className="inline-flex items-center gap-1.5">
+            {i > 0 && <Icon name="ChevronRight" className="size-3 text-muted-foreground" />}
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full px-2 py-0.5",
+                st.done ? "bg-green-600/15 text-green-700 dark:text-green-400" : st.current ? "bg-primary/15 font-medium text-primary" : "text-muted-foreground",
+              )}
+            >
+              {st.done ? <Icon name="Check" className="size-3" /> : <span className="text-[10px]">{i + 1}</span>}
+              {st.label}
+            </span>
+          </span>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {stage === "proposed" && (
+          <Button
+            size="sm"
+            disabled={busy !== null || (fix.conflict ?? null) !== null}
+            onClick={() =>
+              act("apply", () =>
+                rpc.call("fix_apply", { ref: refObj, item }).then((r) => {
+                  if (!r.applied) throw new Error(`The patch did not apply: ${r.detail}`);
+                  setDone("Changes made in the PR workspace (not staged).");
+                }),
+              )
+            }
+          >
+            {spin("apply") ?? <Icon name="Download" className="size-3.5" />}
+            Make the changes
+          </Button>
+        )}
+        {stage === "proposed" && (fix.conflict ?? null) !== null && <span className="text-[11px] text-yellow-600 dark:text-yellow-400">{fix.conflict}</span>}
+        {stage === "unstaged" && (
+          <Button size="sm" disabled={busy !== null} onClick={() => act("stage", () => rpc.call("workspace_stage", { ref: refObj, items: [item], stage: true }))}>
+            {spin("stage") ?? <Icon name="Check" className="size-3.5" />}
+            Stage changes
+          </Button>
+        )}
+        {stage === "staged" && !committing && (
+          <>
+            <Button size="sm" disabled={busy !== null} onClick={() => setCommitting(true)}>
+              <Icon name="Check" className="size-3.5" />
+              Commit…
+            </Button>
+            <Button size="sm" variant="ghost" disabled={busy !== null} onClick={() => act("unstage", () => rpc.call("workspace_stage", { ref: refObj, items: [item], stage: false }))}>
+              Unstage
+            </Button>
+          </>
+        )}
+        {stage === "committed" && !confirmPush && (
+          <Button size="sm" disabled={busy !== null || ahead === 0 || ws?.workspace?.behind === true} onClick={() => setConfirmPush(true)}>
+            <Icon name="Send" className="size-3.5" />
+            Push to {branch}
+          </Button>
+        )}
+        {stage === "pushed" && <span className="text-[11px] text-green-700 dark:text-green-400">Pushed to {branch}.</span>}
+        {done !== null && <span className="text-[11px] text-muted-foreground">{done}</span>}
+      </div>
+      {stage === "staged" && committing && (
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 text-[11px] text-muted-foreground">
+            <span>
+              Commit message for the {stagedCount} staged file{stagedCount === 1 ? "" : "s"}
+              {stagedCount > (fix.patch.match(/^diff --git |^\+\+\+ /gm)?.length ?? 0) ? " (includes other staged changes)" : ""}
+            </span>
+            <div className="flex-1" />
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-[11px]"
+              disabled={busy !== null || ws?.commitMessage?.status === "running"}
+              onClick={() => act("draft", () => rpc.call("commit_message_draft", refObj))}
+            >
+              {ws?.commitMessage?.status === "running" ? <Icon name="Loader" className="size-3 animate-spin" /> : <Icon name="Bot" className="size-3" />}
+              {ws?.commitMessage?.status === "running" ? "Writing…" : "Regenerate message"}
+            </Button>
+          </div>
+          <Textarea
+            value={message}
+            onChange={setMessage}
+            placeholder={ws?.commitMessage?.status === "running" ? "Writing the commit message from the staged diff…" : "Commit message"}
+            rows={3}
+          />
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              disabled={busy !== null || message.trim() === ""}
+              onClick={() =>
+                act("commit", () =>
+                  rpc.call("workspace_commit", { ref: refObj, message: message.trim() }).then((r) => {
+                    setDone(r.detail);
+                    setCommitting(false);
+                  }),
+                )
+              }
+            >
+              {spin("commit") ?? <Icon name="Check" className="size-3.5" />}
+              Commit
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => setCommitting(false)}>
+              Cancel
+            </Button>
+          </div>
+        </div>
+      )}
+      {stage === "committed" && confirmPush && (
+        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+          <span>
+            Push {ahead} commit{ahead === 1 ? "" : "s"} to <span className="font-mono">{branch}</span>
+            {mine ? "" : <span className="text-yellow-600 dark:text-yellow-400"> — {branchOwner}'s branch; they'll see it on their PR</span>}?
+          </span>
+          <Button
+            size="sm"
+            disabled={busy !== null}
+            onClick={() =>
+              act("push", () =>
+                rpc.call("workspace_push", refObj).then((r) => {
+                  setDone(r.detail);
+                  setConfirmPush(false);
+                }),
+              )
+            }
+          >
+            {spin("push") ?? <Icon name="Send" className="size-3.5" />}
+            Yes, push
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => setConfirmPush(false)}>
+            Cancel
+          </Button>
+        </div>
+      )}
+      {ws?.workspace?.behind === true && stage === "committed" && (
+        <p className="text-[11px] text-yellow-600 dark:text-yellow-400">The branch moved on GitHub since this was committed; pushing would be rejected.</p>
+      )}
+    </div>
+  );
+}
+
 function FindingCard({
   rpc,
   refObj,
@@ -2217,6 +2426,8 @@ function FindingCard({
   onLocate,
   suggesting,
   onSuggest,
+  branchOwner,
+  mine,
   onChanged,
   onError,
   onDiscuss,
@@ -2232,6 +2443,8 @@ function FindingCard({
   onLocate: () => void;
   suggesting: boolean;
   onSuggest: (ids?: string[]) => void;
+  branchOwner: string;
+  mine: boolean;
   onChanged: () => void;
   onError: (message: string) => void;
   onDiscuss: (item: string, label: string) => void;
@@ -2277,6 +2490,15 @@ function FindingCard({
   const sugInline = sug !== null && commentTarget(files, { path: sug.path, startLine: sug.startLine, endLine: sug.endLine }).mode === "inline";
   const [withSuggestion, setWithSuggestion] = useRemembered<boolean>(`ghpr:${prKey(refObj)}:sug:${finding.id}`, true);
   const [findingTab, setFindingTab] = useRemembered<"context" | "fix">(`ghpr:${prKey(refObj)}:findingtab:${finding.id}`, "context");
+  // Opening a fix with no code yet writes the code for every finding on the PR that lacks it (once per PR per session).
+  const hasCode = state.fix !== null && state.fix.status !== "failed" && state.fix.patch.trim() !== "";
+  useEffect(() => {
+    if (findingTab !== "fix" || hasCode || suggesting || state.fix?.status === "pending" || finding.status === "dismissed") return;
+    const k = prKey(refObj);
+    if (autoCodeRequested.has(k)) return;
+    autoCodeRequested.add(k);
+    onSuggest();
+  }, [findingTab, hasCode, suggesting]); // eslint-disable-line react-hooks/exhaustive-deps
   const useSug = sug !== null && sugInline && withSuggestion;
   const outBody = useSug ? `${text.trim()}\n\n\`\`\`suggestion\n${sug.replacement.replace(/\n+$/, "")}\n\`\`\`` : text;
   const outTarget = useSug
@@ -2400,6 +2622,18 @@ function FindingCard({
                   </>
                 );
               })()}
+              {hasCode && state.fix !== null && (
+                <FixPipeline
+                  rpc={rpc}
+                  refObj={refObj}
+                  item={item}
+                  fix={state.fix}
+                  branchOwner={branchOwner}
+                  mine={mine}
+                  onChanged={onChanged}
+                  onError={onError}
+                />
+              )}
               {sug !== null &&
                 (sugInline ? (
                   <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
@@ -2430,7 +2664,6 @@ function FindingCard({
                       <Icon name="Check" className="size-3.5" /> Accept fix
                     </Button>
                   ))}
-                {state.fix?.status === "applied" && <StageChip stage={(state.fix.pushedAt ?? null) !== null ? "pushed" : (state.fix.stage ?? "unstaged")} />}
                 <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onDiscuss(item, where)}>
                   <Icon name="MessagesSquare" className="size-3.5" />
                   {state.discussThreadId !== null ? "Revise in discussion" : "Discuss the fix"}
@@ -3955,6 +4188,8 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                     rpc.call("finding_locate", refObj).then(load, (c) => onError(describe(c)));
                   }}
                   suggesting={detail.review.suggesting ?? false}
+                  branchOwner={detail.author}
+                  mine={detail.summary.role === "author"}
                   onSuggest={(ids) => {
                     rpc.call("suggest_start", { ref: refObj, ids: ids ?? null }).then(load, (c) => onError(describe(c)));
                   }}
