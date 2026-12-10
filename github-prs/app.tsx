@@ -2020,6 +2020,7 @@ function FindingCard({
   const sug = finding.suggestion ?? null;
   const sugInline = sug !== null && commentTarget(files, { path: sug.path, startLine: sug.startLine, endLine: sug.endLine }).mode === "inline";
   const [withSuggestion, setWithSuggestion] = useRemembered<boolean>(`ghpr:${prKey(refObj)}:sug:${finding.id}`, true);
+  const [findingTab, setFindingTab] = useRemembered<"context" | "fix">(`ghpr:${prKey(refObj)}:findingtab:${finding.id}`, "context");
   const useSug = sug !== null && sugInline && withSuggestion;
   const outBody = useSug ? `${text.trim()}\n\n\`\`\`suggestion\n${sug.replacement.replace(/\n+$/, "")}\n\`\`\`` : text;
   const outTarget = useSug
@@ -2058,6 +2059,58 @@ function FindingCard({
           )}
           {postedWhere !== null && <p className="text-[11px] text-green-600 dark:text-green-400">Posted {postedWhere}.</p>}
           <Markdown content={finding.body} className="text-sm" />
+          {(() => {
+            const hasFix = (finding.fix ?? null) !== null || finding.suggestion !== null || (state.fix !== null && state.fix.status !== "failed");
+            return (
+              <div className="flex items-center gap-1 border-b border-border">
+                {(
+                  [
+                    ["context", "Context"],
+                    ["fix", "Proposed fix"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setFindingTab(id)}
+                    className={cn(
+                      "-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-xs transition-colors hover:text-foreground",
+                      findingTab === id ? "border-primary font-medium text-foreground" : "border-transparent text-muted-foreground",
+                    )}
+                  >
+                    <Icon name={id === "context" ? "FileText" : "Code"} className="size-3.5" />
+                    {label}
+                    {id === "fix" && state.fix?.status === "pending" && <Icon name="Loader" className="size-3 animate-spin" />}
+                    {id === "fix" && hasFix && state.fix?.status !== "pending" && <span className="size-1.5 rounded-full bg-green-600" />}
+                  </button>
+                ))}
+              </div>
+            );
+          })()}
+          {findingTab === "context" && (
+            <>
+          <FindingContext
+            rpc={rpc}
+            refObj={refObj}
+            id={finding.id}
+            refs={locations}
+            attached={chosen}
+            files={files}
+            missing={
+              finding.refs.length === 0
+                ? {
+                    hint: "Only the flagged line is known for this finding — it predates related-code locations.",
+                    busy: locating,
+                    busyLabel: "Finding related code…",
+                    actionLabel: "Find related code",
+                    onAction: onLocate,
+                  }
+                : null
+            }
+          />
+            </>
+          )}
+          {findingTab === "fix" && (
           <div className="space-y-2 rounded-md border border-green-600/30 bg-green-600/5 px-3 py-2">
             <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-green-700 dark:text-green-400">
               <Icon name="Check" className="size-3" />
@@ -2088,26 +2141,28 @@ function FindingCard({
                 )}
               </>
             )}
+          {state.fix !== null && state.fix.status !== "failed" && (
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+                  Code from the discussion
+                  {state.fix.status === "pending" && <Icon name="Loader" className="size-3 animate-spin" />}
+                  <span className="font-normal normal-case tracking-normal">— a preview of the change; it isn't applied anywhere</span>
+                </div>
+                {state.fix.summary !== "" && <Markdown content={state.fix.summary} className="text-xs" />}
+                {state.fix.patch.trim() !== "" && <FixFiles patch={state.fix.patch} notes={state.fix.notes} storageKey={`ghpr:${prKey(refObj)}:findingfix:${finding.id}`} />}
+              </div>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onDiscuss(item, where)}>
+                <Icon name="MessagesSquare" className="size-3.5" />
+                {state.discussThreadId !== null ? "Revise in discussion" : "Discuss the fix"}
+              </Button>
+              <span className="text-[11px] text-muted-foreground">
+                Ask the discussion to change the fix or to “show it as code”; Update from discussion refreshes this tab.
+              </span>
+            </div>
           </div>
-          <FindingContext
-            rpc={rpc}
-            refObj={refObj}
-            id={finding.id}
-            refs={locations}
-            attached={chosen}
-            files={files}
-            missing={
-              finding.refs.length === 0
-                ? {
-                    hint: "Only the flagged line is known for this finding — it predates related-code locations.",
-                    busy: locating,
-                    busyLabel: "Finding related code…",
-                    actionLabel: "Find related code",
-                    onAction: onLocate,
-                  }
-                : null
-            }
-          />
+          )}
           {(
             <>
               <Textarea
