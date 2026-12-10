@@ -1975,7 +1975,7 @@ function FindingCard({
   locating: boolean;
   onLocate: () => void;
   suggesting: boolean;
-  onSuggest: () => void;
+  onSuggest: (ids?: string[]) => void;
   onChanged: () => void;
   onError: (message: string) => void;
   onDiscuss: (item: string, label: string) => void;
@@ -2111,57 +2111,62 @@ function FindingCard({
             </>
           )}
           {findingTab === "fix" && (
-          <div className="space-y-2 rounded-md border border-green-600/30 bg-green-600/5 px-3 py-2">
-            <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-green-700 dark:text-green-400">
-              <Icon name="Check" className="size-3" />
-              Proposed fix
-            </div>
-            {(finding.fix ?? null) !== null ? (
-              <Markdown content={finding.fix ?? ""} className="text-sm" />
-            ) : (
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <span>This finding predates proposed fixes.</span>
-                <Button size="sm" variant="outline" className="h-6 text-[11px]" disabled={suggesting} onClick={onSuggest}>
-                  {suggesting ? <Icon name="Loader" className="size-3 animate-spin" /> : <Icon name="Bot" className="size-3" />}
-                  {suggesting ? "Proposing fixes…" : "Propose fixes"}
-                </Button>
-              </div>
-            )}
-            {sug !== null && (
-              <>
-                <SuggestionPreview rpc={rpc} refObj={refObj} suggestion={sug} />
-                {sugInline ? (
+            <div className="space-y-2">
+              {(() => {
+                const code = state.fix !== null && state.fix.status !== "failed" && state.fix.patch.trim() !== "" ? state.fix : null;
+                const prose = (finding.fix ?? null) !== null ? (finding.fix ?? "") : (code?.summary ?? "");
+                return (
+                  <>
+                    {prose !== "" && (
+                      <div className="flex gap-2 rounded-md border border-green-600/30 bg-green-600/5 px-3 py-2">
+                        <Icon name="Check" className="mt-0.5 size-3.5 shrink-0 text-green-700 dark:text-green-400" />
+                        <Markdown content={prose} className="text-sm" />
+                      </div>
+                    )}
+                    {code !== null ? (
+                      <FixFiles patch={code.patch} notes={code.notes} storageKey={`ghpr:${prKey(refObj)}:findingfix:${finding.id}`} />
+                    ) : suggesting || state.fix?.status === "pending" ? (
+                      <div className="rounded-md border border-dashed border-border px-3 py-6 text-center">
+                        <Spinner label="Writing the fix as code — the changed files with a note on each change…" />
+                      </div>
+                    ) : (
+                      <div className="space-y-2 rounded-md border border-dashed border-border px-3 py-3">
+                        {sug !== null && <SuggestionPreview rpc={rpc} refObj={refObj} suggestion={sug} />}
+                        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                          <span>{prose === "" ? "No proposed fix yet." : "No code for this fix yet."}</span>
+                          <Button size="sm" variant="outline" className="h-6 text-[11px]" onClick={() => onSuggest([finding.id])}>
+                            <Icon name="Code" className="size-3" />
+                            Show the fix as code
+                          </Button>
+                        </div>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
+              {sug !== null &&
+                (sugInline ? (
                   <label className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
                     <input type="checkbox" checked={withSuggestion} onChange={(e) => setWithSuggestion(e.target.checked)} />
-                    Post as a one-click GitHub suggestion (attaches to lines {sug.startLine}
+                    Post the comment as a one-click GitHub suggestion (attaches to lines {sug.startLine}
                     {sug.endLine !== sug.startLine ? `–${sug.endLine}` : ""} of {sug.path.split("/").pop()})
                   </label>
                 ) : (
-                  <p className="text-[11px] text-muted-foreground">These lines aren't in the PR diff, so it can't be a GitHub suggestion; the fix is described in the comment.</p>
+                  <p className="text-[11px] text-muted-foreground">The suggested lines aren't in the PR diff, so it can't be a GitHub suggestion; the comment describes the fix.</p>
+                ))}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onDiscuss(item, where)}>
+                  <Icon name="MessagesSquare" className="size-3.5" />
+                  {state.discussThreadId !== null ? "Revise in discussion" : "Discuss the fix"}
+                </Button>
+                {state.fix !== null && state.fix.status !== "pending" && (
+                  <Button size="sm" variant="ghost" className="h-7 text-xs" disabled={suggesting} onClick={() => onSuggest([finding.id])}>
+                    <Icon name="RefreshCw" className="size-3.5" /> Regenerate code
+                  </Button>
                 )}
-              </>
-            )}
-          {state.fix !== null && state.fix.status !== "failed" && (
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
-                  Code from the discussion
-                  {state.fix.status === "pending" && <Icon name="Loader" className="size-3 animate-spin" />}
-                  <span className="font-normal normal-case tracking-normal">— a preview of the change; it isn't applied anywhere</span>
-                </div>
-                {state.fix.summary !== "" && <Markdown content={state.fix.summary} className="text-xs" />}
-                {state.fix.patch.trim() !== "" && <FixFiles patch={state.fix.patch} notes={state.fix.notes} storageKey={`ghpr:${prKey(refObj)}:findingfix:${finding.id}`} />}
+                <span className="text-[11px] text-muted-foreground">A preview — nothing is applied. Update from discussion refreshes it.</span>
               </div>
-            )}
-            <div className="flex flex-wrap items-center gap-2">
-              <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => onDiscuss(item, where)}>
-                <Icon name="MessagesSquare" className="size-3.5" />
-                {state.discussThreadId !== null ? "Revise in discussion" : "Discuss the fix"}
-              </Button>
-              <span className="text-[11px] text-muted-foreground">
-                Ask the discussion to change the fix or to “show it as code”; Update from discussion refreshes this tab.
-              </span>
             </div>
-          </div>
           )}
           {(
             <>
@@ -3671,8 +3676,8 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                     rpc.call("finding_locate", refObj).then(load, (c) => onError(describe(c)));
                   }}
                   suggesting={detail.review.suggesting ?? false}
-                  onSuggest={() => {
-                    rpc.call("suggest_start", refObj).then(load, (c) => onError(describe(c)));
+                  onSuggest={(ids) => {
+                    rpc.call("suggest_start", { ref: refObj, ids: ids ?? null }).then(load, (c) => onError(describe(c)));
                   }}
                   onChanged={load}
                   onError={onError}

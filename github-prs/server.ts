@@ -151,7 +151,8 @@ export const rpcContract = defineRpcContract({
     output: z.object({ url: z.string(), where: z.string() }),
   },
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
-  suggest_start: { input: prRefSchema, output: reviewStateSchema },
+  /** ids: just these findings; null = every open finding whose fix has no code yet. */
+  suggest_start: { input: z.object({ ref: prRefSchema, ids: z.array(z.string()).nullable().default(null) }), output: reviewStateSchema },
   discuss_sync: { input: z.object({ ref: prRefSchema, item: z.string() }), output: itemStateSchema },
   finding_set_target: {
     input: z.object({
@@ -1759,24 +1760,36 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
   }
 
   /** Propose a fix for every open finding that doesn't have one yet (findings from before fixes existed). */
-  async function startSuggest(ref: PrRef): Promise<ReviewState> {
+  async function startSuggest(ref: PrRef, ids: string[] | null = null): Promise<ReviewState> {
     const detail = await getDetail(ref);
     const key = prKey(ref);
-    const missing = detail.review.findings.filter((f) => (f.fix ?? null) === null && f.status !== "dismissed");
+    const hasCode = (id: string) => {
+      const fx = detail.items[`f:${id}`]?.fix ?? null;
+      return fx !== null && fx.status !== "failed" && fx.patch.trim() !== "";
+    };
+    const missing = detail.review.findings.filter((f) =>
+      ids !== null ? ids.includes(f.id) : f.status !== "dismissed" && !hasCode(f.id),
+    );
     if (missing.length === 0 || detail.review.suggesting === true) return detail.review;
     const list = missing
       .map(
         (f) =>
-          `- findingId ${JSON.stringify(f.id)}: [${f.priority}] ${f.title} — at ${f.path}${f.line === null ? "" : `:${f.line}`}\n  ${f.body.replace(/\s+/g, " ").slice(0, 1500)}`,
+          `- findingId ${JSON.stringify(f.id)}: [${f.priority}] ${f.title} — at ${f.path}${f.line === null ? "" : `:${f.line}`}\n  Problem: ${f.body.replace(/\s+/g, " ").slice(0, 1500)}${(f.fix ?? null) !== null ? `\n  Fix so far: ${(f.fix ?? "").replace(/\s+/g, " ").slice(0, 800)}` : ""}`,
       )
       .join("\n");
     const worktree = await ensureWorktree(ref, detail.summary);
+    const codeDir = worktree?.path ?? detail.checkout?.path ?? null;
     const prompt = [
-      `Propose the fix for each review finding below on GitHub PR ${key}. The reviewer wants each comment to say what to do about the problem, not only point it out.`,
+      `Write the fix, as code, for each review finding below on GitHub PR ${key}, so the reviewer can see exactly what would change and why. Nothing is applied anywhere; these are previews shown beside the review.`,
       prContextText(detail, worktree),
       `Findings:\n${list}`,
-      `For each one: "fix" — concrete enough to act on: what to change, where, and how (1–4 sentences, or a short fenced code snippet), the smallest change that resolves it, checked against the real code (names, types, callers). "suggestion" — ONLY when the fix is a local edit of a few consecutive lines that are in the PR diff on the head side: { path, startLine, endLine, replacement } with the exact new text for those whole lines (indentation preserved, no fence), so it can be posted as a one-click GitHub suggestion; otherwise null. If on reflection a finding isn't a real problem, say so in "fix" instead of inventing a change.`,
-      `Publish all of them with ONE ghpr_set_finding_fixes call, reply here with one line, and stop. Never edit files or post to GitHub.`,
+      `For each finding give:
+- "fix": 1–3 sentences — what the change is and why it resolves the problem (keep any "Fix so far" unless the code shows it's wrong).
+- "patch": a unified diff against the PR workspace${codeDir === null ? "" : ` ${JSON.stringify(codeDir)}`} (a \`diff --git a/<path> b/<path>\` line per file, paths from the repo root): the smallest change that resolves the finding, touching every file it needs. Verify it applies: write it under $TMPDIR and run \`git -C ${codeDir ?? "<workspace>"} apply --check <file>\` (modifies nothing). Don't edit files.
+- "notes": one per meaningful hunk — { path, startLine, endLine, note } on the NEW side of the patch — saying what that change does AND how it addresses the problem (e.g. "Checks the network's contract before revoking, so a caller who can only write their own contract can't delete another's enrollment").
+- "suggestion": ONLY when the whole fix is a local edit of a few consecutive head-side lines in the PR diff: { path, startLine, endLine, replacement } with the exact new text of those lines (indentation preserved, no fence); otherwise null.
+If on reflection a finding isn't a real problem, say so in "fix" and leave patch empty.`,
+      `Publish everything with ONE ghpr_set_finding_fixes call (patches that don't apply are rejected with the reason — fix them and call again for those), reply here with one line, and stop. Never edit files or post to GitHub.`,
     ].join("\n\n");
     await mutateReview(ref, (r) => {
       r.suggesting = true;
@@ -2435,6 +2448,8 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
             .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
           enqueueDiscussions(ref, ordered.map((f) => `f:${f.id}`));
         }
+        // Every finding gets its fix as code (files + inline notes) in the background.
+        if (added.length > 0) void startSuggest(ref).catch((c: unknown) => bb.log.warn(`fix previews: ${describe(c)}`));
         return `Reported ${added.length} finding(s) to the PR panel${matched.size > 0 ? ` (${matched.size} matched findings from an earlier round and kept their discussions)` : ""}.`;
       } catch (cause) {
         return toolError(describe(cause));
@@ -2567,7 +2582,18 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
     presentation: { label: { pending: "Proposing fixes", completed: "Proposed fixes" } },
     parameters: z.object({
       items: z
-        .array(z.object({ findingId: z.string(), fix: z.string().min(1).max(6000), suggestion: z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), replacement: z.string().max(8000) }).nullable().default(null) }))
+        .array(
+          z.object({
+            findingId: z.string(),
+            fix: z.string().min(1).max(6000),
+            suggestion: z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), replacement: z.string().max(8000) }).nullable().default(null),
+            patch: z.string().max(200_000).default(""),
+            notes: z
+              .array(z.object({ path: z.string().min(1), startLine: z.number().int().positive(), endLine: z.number().int().positive(), note: z.string().min(1).max(2000) }))
+              .max(30)
+              .default([]),
+          }),
+        )
         .min(1)
         .max(30),
     }),
@@ -2576,6 +2602,40 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
         const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
         if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
         const ref = parseKey(meta.ghprPr);
+        // Patches must apply to the PR workspace, so the preview shows real code.
+        const codeDir = await codeDirFor(ref);
+        const rejected: string[] = [];
+        for (const it of items) {
+          if (it.patch.trim() === "" || codeDir === null) continue;
+          const file = join(tmpdir(), `ghpr-${randomUUID()}.patch`);
+          await writeFile(file, it.patch.endsWith("\n") ? it.patch : `${it.patch}\n`, "utf8");
+          try {
+            await git(codeDir, ["apply", "--check", "--whitespace=nowarn", file]);
+          } catch (cause) {
+            rejected.push(`${it.findingId}: ${describe(cause).split("\n").slice(0, 3).join(" ")}`);
+            it.patch = "";
+          } finally {
+            await unlink(file).catch(() => undefined);
+          }
+        }
+        for (const it of items) {
+          if (it.patch.trim() === "") continue;
+          await mutateItem(ref, `f:${it.findingId}`, (x) => {
+            x.fix = {
+              status: "ready",
+              summary: it.fix,
+              patch: it.patch,
+              notes: it.notes.map((n) => ({ ...n, endLine: Math.max(n.endLine, n.startLine) })),
+              error: null,
+              threadId,
+              appliedAt: null,
+              pushedAt: null,
+              conflict: null,
+              acceptedAt: null,
+              stage: null,
+            };
+          });
+        }
         const updated = await mutateReview(ref, (r) => {
           let n = 0;
           for (const it of items) {
@@ -2585,10 +2645,12 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
             f.suggestion = it.suggestion === null ? null : { ...it.suggestion, endLine: Math.max(it.suggestion.endLine, it.suggestion.startLine) };
             n++;
           }
-          r.suggesting = false;
+          r.suggesting = rejected.length > 0;
           return n;
         });
-        return `Set fixes for ${updated} finding(s).`;
+        return rejected.length > 0
+          ? toolError(`Recorded ${updated} fix(es), but these patches don't apply to the PR workspace — regenerate them against the files as they are there and call ghpr_set_finding_fixes again for just those:\n${rejected.join("\n")}`)
+          : `Set fixes for ${updated} finding(s).`;
       } catch (cause) {
         return toolError(describe(cause));
       }
@@ -3883,7 +3945,7 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
       }),
     finding_post: ({ ref, findingId, body, target }) => postFinding(ref, findingId, body, target),
     walkthrough_start: (ref) => startWalkthrough(ref),
-    suggest_start: (ref) => startSuggest(ref),
+    suggest_start: ({ ref, ids }) => startSuggest(ref, ids),
     discuss_sync: ({ ref, item }) => syncFromDiscussion(ref, item),
     finding_set_target: async ({ ref, findingId, target }) => {
       await mutateReview(ref, (r) => {
