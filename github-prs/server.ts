@@ -151,6 +151,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ url: z.string(), where: z.string() }),
   },
   walkthrough_start: { input: prRefSchema, output: walkthroughSchema },
+  verify_start: { input: z.object({ ref: prRefSchema, ids: z.array(z.string()).nullable().default(null) }), output: reviewStateSchema },
   /** ids: just these findings; null = every open finding whose fix has no code yet. */
   suggest_start: { input: z.object({ ref: prRefSchema, ids: z.array(z.string()).nullable().default(null) }), output: reviewStateSchema },
   discuss_sync: { input: z.object({ ref: prRefSchema, item: z.string() }), output: itemStateSchema },
@@ -1760,6 +1761,64 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
   }
 
   /** Propose a fix for every open finding that doesn't have one yet (findings from before fixes existed). */
+  /** Discussions (if enabled) and fix code for findings that are worth acting on. */
+  async function followUpFindings(ref: PrRef, ids: string[]): Promise<void> {
+    if (ids.length === 0) return;
+    const state = await readState(ref);
+    const findings = (state.review?.findings ?? []).filter((f) => ids.includes(f.id) && f.status !== "dismissed");
+    const { autoDiscuss } = await settings.get();
+    if (autoDiscuss) {
+      const ordered = findings
+        .filter((f) => (state.items[`f:${f.id}`]?.discussThreadId ?? null) === null)
+        .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
+      enqueueDiscussions(ref, ordered.map((f) => `f:${f.id}`));
+    }
+    if (findings.length > 0) void startSuggest(ref).catch((c: unknown) => bb.log.warn(`fix previews: ${describe(c)}`));
+  }
+
+  /** Check the findings the review couldn't confirm: prove each from the code, or refute it. */
+  async function startVerify(ref: PrRef, ids: string[] | null = null): Promise<ReviewState> {
+    const detail = await getDetail(ref);
+    const key = prKey(ref);
+    const targets = detail.review.findings.filter((f) =>
+      ids !== null ? ids.includes(f.id) : f.status === "open" && f.confidence !== "confirmed" && (f.verification ?? null) === null,
+    );
+    if (targets.length === 0 || detail.review.verifying === true) return detail.review;
+    const list = targets
+      .map(
+        (f) =>
+          `- findingId ${JSON.stringify(f.id)}: [${f.priority}] ${f.title} — at ${f.path}${f.line === null ? "" : `:${f.line}`}\n  Claim: ${f.body.replace(/\s+/g, " ").slice(0, 1500)}${f.scenario === null ? "" : `\n  Failure scenario: ${f.scenario.replace(/\s+/g, " ").slice(0, 600)}`}`,
+      )
+      .join("\n");
+    const worktree = await ensureWorktree(ref, detail.summary);
+    const prompt = [
+      `Verify the review findings below on GitHub PR ${key}. The review flagged them but could not confirm them; the reviewer only wants to raise issues that actually exist. Be a skeptic: try hard to disprove each one, and confirm it only with concrete evidence.`,
+      prContextText(detail, worktree),
+      `Findings to verify:\n${list}`,
+      `For each: trace the real code path the claim depends on (callers, types, error handling, config, migrations, what the caller actually passes), check whether existing guards, invariants, or tests already prevent it, and where it helps run the existing tests or a build in the workspace. Decide:
+- "confirmed": you can show the failure happens — cite the exact lines and the sequence of events (and any test or command output).
+- "refuted": it can't happen — cite what prevents it (the guard, the invariant, the caller that never passes that value, the test that covers it).
+- "uncertain": only if the answer truly depends on something outside this repo (runtime config, another service's behavior) — say exactly what would settle it.
+Evidence: 2–5 sentences with file:line references. Don't edit files.`,
+      `Publish all verdicts with ONE ghpr_set_verifications call, reply here with one line, and stop. Never post to GitHub.`,
+    ].join("\n\n");
+    await mutateReview(ref, (r) => {
+      r.verifying = true;
+    });
+    try {
+      const threadId = await spawnWorker(`Verify findings: ${key}`, prompt, { ghprKind: "verify", ghprPr: key });
+      await mutateReview(ref, (r) => {
+        r.verifyThreadId = threadId;
+      });
+    } catch (cause) {
+      await mutateReview(ref, (r) => {
+        r.verifying = false;
+      });
+      throw cause;
+    }
+    return (await readState(ref)).review ?? emptyReview();
+  }
+
   async function startSuggest(ref: PrRef, ids: string[] | null = null): Promise<ReviewState> {
     const detail = await getDetail(ref);
     const key = prKey(ref);
@@ -1767,8 +1826,9 @@ Weigh blast radius and reversibility over size: a 5-line auth change can be high
       const fx = detail.items[`f:${id}`]?.fix ?? null;
       return fx !== null && fx.status !== "failed" && fx.patch.trim() !== "";
     };
+    const awaitingCheck = (f: ReviewState["findings"][number]) => f.confidence !== "confirmed" && (f.verification ?? null) === null;
     const missing = detail.review.findings.filter((f) =>
-      ids !== null ? ids.includes(f.id) : f.status !== "dismissed" && !hasCode(f.id),
+      ids !== null ? ids.includes(f.id) : f.status !== "dismissed" && !hasCode(f.id) && !awaitingCheck(f),
     );
     if (missing.length === 0 || detail.review.suggesting === true) return detail.review;
     const list = missing
@@ -2413,6 +2473,7 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
           fix: f.fix,
           suggestion: f.suggestion === null ? null : { ...f.suggestion, endLine: Math.max(f.suggestion.endLine, f.suggestion.startLine) },
           status: "open" as const,
+          verification: null,
           postedAt: null,
           target: null,
           posted: null,
@@ -2440,16 +2501,11 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
             it.draftStatus = "ready";
           });
         }
-        const { autoDiscuss } = await settings.get();
-        if (autoDiscuss) {
-          const items = (await readState(ref)).items;
-          const ordered = [...added]
-            .filter((f) => (items[`f:${f.id}`]?.discussThreadId ?? null) === null)
-            .sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]);
-          enqueueDiscussions(ref, ordered.map((f) => `f:${f.id}`));
-        }
-        // Every finding gets its fix as code (files + inline notes) in the background.
-        if (added.length > 0) void startSuggest(ref).catch((c: unknown) => bb.log.warn(`fix previews: ${describe(c)}`));
+        // Confirmed findings go straight on; unconfirmed ones are checked first, and
+        // only those that hold up get discussions and code (see finishVerification).
+        await followUpFindings(ref, added.filter((f) => f.confidence === "confirmed").map((f) => f.id));
+        const unsure = added.filter((f) => f.confidence !== "confirmed").map((f) => f.id);
+        if (unsure.length > 0) void startVerify(ref, unsure).catch((c: unknown) => bb.log.warn(`verify findings: ${describe(c)}`));
         return `Reported ${added.length} finding(s) to the PR panel${matched.size > 0 ? ` (${matched.size} matched findings from an earlier round and kept their discussions)` : ""}.`;
       } catch (cause) {
         return toolError(describe(cause));
@@ -2570,6 +2626,46 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
           enqueueDiscussions(ref, ordered.map((x) => x.item));
         }
         return `Ranked ${items.length} comment(s) in the PR panel.`;
+      } catch (cause) {
+        return toolError(describe(cause));
+      }
+    },
+  });
+
+  bb.agents.registerTool({
+    name: "ghpr_set_verifications",
+    description: "Record whether each checked review finding is confirmed, refuted, or still uncertain, with evidence.",
+    presentation: { label: { pending: "Recording verifications", completed: "Recorded verifications" } },
+    parameters: z.object({
+      items: z
+        .array(z.object({ findingId: z.string(), verdict: z.enum(["confirmed", "refuted", "uncertain"]), evidence: z.string().min(1).max(4000) }))
+        .min(1)
+        .max(30),
+    }),
+    async execute({ items }, { threadId }) {
+      try {
+        const meta = await bb.sdk.threads.getPluginMetadata({ threadId });
+        if (typeof meta.ghprPr !== "string") return toolError("This thread is not attached to a PR.");
+        const ref = parseKey(meta.ghprPr);
+        const now = new Date().toISOString();
+        const keep: string[] = [];
+        const counts = await mutateReview(ref, (r) => {
+          const c = { confirmed: 0, refuted: 0, uncertain: 0 };
+          for (const it of items) {
+            const f = r.findings.find((x) => x.id === it.findingId);
+            if (f === undefined) continue;
+            f.verification = { verdict: it.verdict, evidence: it.evidence, at: now };
+            c[it.verdict]++;
+            if (it.verdict === "confirmed") f.confidence = "confirmed";
+            // Refuted findings leave the open list; they stay under Dismissed with the evidence.
+            if (it.verdict === "refuted" && f.status === "open") f.status = "dismissed";
+            if (it.verdict !== "refuted") keep.push(f.id);
+          }
+          r.verifying = false;
+          return c;
+        });
+        await followUpFindings(ref, keep);
+        return `Recorded: ${counts.confirmed} confirmed, ${counts.refuted} refuted (dismissed), ${counts.uncertain} uncertain.`;
       } catch (cause) {
         return toolError(describe(cause));
       }
@@ -2809,6 +2905,13 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
           "You are a read-only worker building a ground-up walkthrough of one PR. Publish it with one ghpr_publish_walkthrough call; never edit files, never run git write commands, never post to GitHub.",
       };
     }
+    if (kind === "verify") {
+      return {
+        tools: ["ghpr_set_verifications"],
+        skills: [],
+        instructions: "You verify review findings against the real code and publish verdicts with one ghpr_set_verifications call. Read-only: never edit files or post to GitHub; running existing tests and builds in the workspace is fine.",
+      };
+    }
     if (kind === "suggest") {
       return {
         tools: ["ghpr_set_finding_fixes"],
@@ -2889,6 +2992,13 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
           a.status = "failed";
           a.error = "The analysis worker finished without publishing. Run it again.";
         });
+      }
+      return;
+    }
+    if (kind === "verify") {
+      const review = (await readState(ref)).review;
+      if (review?.verifying === true && review.verifyThreadId === threadId) {
+        await mutateReview(ref, (r) => void (r.verifying = false));
       }
       return;
     }
@@ -3959,6 +4069,7 @@ If on reflection a finding isn't a real problem, say so in "fix" and leave patch
     finding_post: ({ ref, findingId, body, target }) => postFinding(ref, findingId, body, target),
     walkthrough_start: (ref) => startWalkthrough(ref),
     suggest_start: ({ ref, ids }) => startSuggest(ref, ids),
+    verify_start: ({ ref, ids }) => startVerify(ref, ids),
     discuss_sync: ({ ref, item }) => syncFromDiscussion(ref, item),
     finding_set_target: async ({ ref, findingId, target }) => {
       await mutateReview(ref, (r) => {

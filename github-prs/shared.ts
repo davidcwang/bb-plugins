@@ -295,6 +295,11 @@ export const findingSchema = z.object({
   /** Explanation of the finding, for you (markdown). */
   body: z.string(),
   status: z.enum(["open", "posted", "dismissed"]),
+  /** The follow-up check of a finding the review couldn't confirm. */
+  verification: z
+    .object({ verdict: z.enum(["confirmed", "refuted", "uncertain"]), evidence: z.string(), at: z.string() })
+    .nullable()
+    .default(null),
   postedAt: z.string().nullable(),
   /** The proposed fix, for you and the comment (markdown); null on older findings. */
   fix: z.string().nullable().default(null),
@@ -340,6 +345,9 @@ export const reviewStateSchema = z.object({
   locateThreadId: z.string().nullable().default(null),
   /** A worker is proposing fixes for findings that lack one. */
   suggesting: z.boolean().default(false),
+  /** A worker is checking the findings the review couldn't confirm. */
+  verifying: z.boolean().default(false),
+  verifyThreadId: z.string().nullable().default(null),
   suggestThreadId: z.string().nullable().default(null),
 });
 export type ReviewState = z.infer<typeof reviewStateSchema>;
@@ -357,6 +365,8 @@ export const emptyReview = (): ReviewState => ({
   locateThreadId: null,
   suggesting: false,
   suggestThreadId: null,
+  verifying: false,
+  verifyThreadId: null,
 });
 
 // ---- walkthrough: ground-up guided tour of the PR ----

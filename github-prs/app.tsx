@@ -1858,6 +1858,15 @@ function sortFindings(findings: Finding[]): Finding[] {
 }
 
 /** One finding at a time: a grouped dropdown plus previous/next. */
+/** Dropdown suffix: where a finding the review couldn't confirm stands. */
+function verifyTag(f: Finding): string {
+  const v = f.verification ?? null;
+  if (v?.verdict === "refuted") return " (refuted)";
+  if (f.confidence === "confirmed") return "";
+  if (v === null) return " (verifying…)";
+  return v.verdict === "uncertain" ? " (couldn't confirm)" : "";
+}
+
 function FindingPager({
   rpc,
   refObj,
@@ -1895,14 +1904,15 @@ function FindingPager({
   if (selected === undefined) return null;
   const groups: Array<[string, Finding[]]> = [
     ["Open — confirmed", sorted.filter((f) => f.status === "open" && f.confidence === "confirmed")],
-    ["Open — lower confidence", sorted.filter((f) => f.status === "open" && f.confidence === "plausible")],
+    ["Verifying…", sorted.filter((f) => f.status === "open" && f.confidence !== "confirmed" && (f.verification ?? null) === null)],
+    ["Open — couldn't confirm", sorted.filter((f) => f.status === "open" && f.confidence !== "confirmed" && (f.verification ?? null) !== null)],
     ["Posted", sorted.filter((f) => f.status === "posted")],
     ["Dismissed", sorted.filter((f) => f.status === "dismissed")],
   ];
   const number = new Map(sorted.map((f, i) => [f.id, i + 1]));
   const glyph = (f: Finding) => (f.status === "posted" ? "💬" : f.status === "dismissed" ? "⊘" : f.confidence === "confirmed" ? "●" : "○");
   const label = (f: Finding) =>
-    `${glyph(f)} #${number.get(f.id)} ${f.priority.toUpperCase()} · ${f.title} — ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`}${f.confidence === "plausible" ? " (unverified)" : ""}`;
+    `${glyph(f)} #${number.get(f.id)} ${f.priority.toUpperCase()} · ${f.title} — ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`}${verifyTag(f)}`;
   return (
     <div className="space-y-2">
       <div className="flex items-center gap-2">
@@ -2208,6 +2218,7 @@ function ReviewFixBar({
 }
 
 const autoCodeRequested = new Set<string>();
+const autoVerifyRequested = new Set<string>();
 
 /**
  * The fix's path to the PR branch, one button per step: make the changes in the
@@ -2426,6 +2437,8 @@ function FindingCard({
   onLocate,
   suggesting,
   onSuggest,
+  verifying,
+  onVerify,
   branchOwner,
   mine,
   onChanged,
@@ -2443,6 +2456,8 @@ function FindingCard({
   onLocate: () => void;
   suggesting: boolean;
   onSuggest: (ids?: string[]) => void;
+  verifying: boolean;
+  onVerify: (ids?: string[]) => void;
   branchOwner: string;
   mine: boolean;
   onChanged: () => void;
@@ -2490,6 +2505,14 @@ function FindingCard({
   const sugInline = sug !== null && commentTarget(files, { path: sug.path, startLine: sug.startLine, endLine: sug.endLine }).mode === "inline";
   const [withSuggestion, setWithSuggestion] = useRemembered<boolean>(`ghpr:${prKey(refObj)}:sug:${finding.id}`, true);
   const [findingTab, setFindingTab] = useRemembered<"context" | "fix">(`ghpr:${prKey(refObj)}:findingtab:${finding.id}`, "context");
+  // A finding the review couldn't confirm gets checked as soon as it's shown (older rounds included; once per PR per session).
+  useEffect(() => {
+    if (finding.status !== "open" || finding.confidence === "confirmed" || (finding.verification ?? null) !== null || verifying) return;
+    const k = prKey(refObj);
+    if (autoVerifyRequested.has(k)) return;
+    autoVerifyRequested.add(k);
+    onVerify();
+  }, [finding.id, verifying]); // eslint-disable-line react-hooks/exhaustive-deps
   // Opening a fix with no code yet writes the code for every finding on the PR that lacks it (once per PR per session).
   const hasCode = state.fix !== null && state.fix.status !== "failed" && state.fix.patch.trim() !== "";
   useEffect(() => {
@@ -2535,6 +2558,37 @@ function FindingCard({
               {finding.scenario}
             </div>
           )}
+          {(() => {
+            const v = finding.verification ?? null;
+            if (v === null) {
+              return finding.confidence !== "confirmed" ? (
+                <div className="flex items-center gap-2 rounded-md border border-dashed border-border px-3 py-2 text-xs text-muted-foreground">
+                  {verifying ? (
+                    <Spinner label="Verifying against the code — confirming or refuting before you spend time on it…" />
+                  ) : (
+                    <>
+                      <span>The review couldn't confirm this one.</span>
+                      <Button size="sm" variant="outline" className="h-6 text-[11px]" onClick={() => onVerify([finding.id])}>
+                        Verify it
+                      </Button>
+                    </>
+                  )}
+                </div>
+              ) : null;
+            }
+            const look =
+              v.verdict === "confirmed"
+                ? { cls: "border-green-600/40 bg-green-600/5", label: "Verified", tone: "text-green-700 dark:text-green-400" }
+                : v.verdict === "refuted"
+                  ? { cls: "border-border bg-muted/30", label: "Refuted — dismissed", tone: "text-muted-foreground" }
+                  : { cls: "border-yellow-500/50 bg-yellow-500/5", label: "Couldn't confirm", tone: "text-yellow-700 dark:text-yellow-400" };
+            return (
+              <div className={cn("rounded-md border px-3 py-2 text-xs", look.cls)}>
+                <span className={cn("font-medium", look.tone)}>{look.label}: </span>
+                <Markdown content={v.evidence} className="inline text-xs [&>p]:inline" />
+              </div>
+            );
+          })()}
           {postedWhere !== null && <p className="text-[11px] text-green-600 dark:text-green-400">Posted {postedWhere}.</p>}
           <Markdown content={finding.body} className="text-sm" />
           {(() => {
@@ -3898,7 +3952,7 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
         item: `f:${f.id}`,
         label: `${f.path}${f.line === null ? "" : `:${f.line}`}`,
         group: "finding" as const,
-        option: `${mark(`f:${f.id}`)}#${n} ${f.priority.toUpperCase()} ${f.severity}${f.confidence === "plausible" ? " (unverified)" : ""} · ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`} — ${short(f.title)}`,
+        option: `${mark(`f:${f.id}`)}#${n} ${f.priority.toUpperCase()} ${f.severity}${verifyTag(f)} · ${f.path.split("/").pop()}${f.line === null ? "" : `:${f.line}`} — ${short(f.title)}`,
       }));
     return [...fromThreads, ...fromComments, ...fromFindings];
   }, [detail, commentList]);
@@ -4188,6 +4242,10 @@ function PrDetailPage({ refObj, onBack }: { refObj: PrRef; onBack: () => void })
                     rpc.call("finding_locate", refObj).then(load, (c) => onError(describe(c)));
                   }}
                   suggesting={detail.review.suggesting ?? false}
+                  verifying={detail.review.verifying ?? false}
+                  onVerify={(ids) => {
+                    rpc.call("verify_start", { ref: refObj, ids: ids ?? null }).then(load, (c) => onError(describe(c)));
+                  }}
                   branchOwner={detail.author}
                   mine={detail.summary.role === "author"}
                   onSuggest={(ids) => {
