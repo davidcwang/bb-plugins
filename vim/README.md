@@ -25,6 +25,6 @@ panels".
   as synthetic keydowns.
 - `vim/nav.ts` — scrolling (any region), message jumps, sidebar cursor.
 - `vim/textarea.ts` — normal/visual mode for plain textareas (other plugins).
-- `vim/palette.ts` — PALETTE mode for Cmd+K / Cmd+Shift+P.
+- `vim/palette.ts` — typing/PALETTE modes for Cmd+K / Cmd+Shift+P.
 - `vim/engine.ts` — document listeners, mode transitions, injected CSS.
 - `vim/store.ts` — tiny external store; `app.tsx` renders the overlay from it.

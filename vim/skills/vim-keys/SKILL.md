@@ -32,9 +32,10 @@ The badge in the bottom-right corner shows the mode.
   0 ^ $ gg G`, `x X s S D C dd cc d{motion} c{motion} yy p P u Ctrl-r`,
   counts). `Enter` still sends the message. `Esc` leaves the composer; `H`
   leaves it straight to the sidebar cursor and `L` back to the thread.
-- **PALETTE** (Cmd+K, Cmd+Shift+P) — palettes open in this mode: `j`/`k`
-  move, `gg`/`G` jump, `Enter`/`l`/`o` run, `i`/`a`/`/` switch to typing.
-  While typing, `Esc` returns to PALETTE mode; in PALETTE mode `Esc` closes.
+- **PALETTE** (Cmd+K, Cmd+Shift+P) — palettes open typing, so the query can
+  be entered right away. `Esc` switches to PALETTE mode: `j`/`k` move,
+  `gg`/`G` jump, `Enter`/`l`/`o` run, `i`/`a`/`/` switch back to typing.
+  In PALETTE mode `Esc` closes.
   `Ctrl-j`/`Ctrl-k`, `Ctrl-n`/`Ctrl-p`, `Ctrl-d`/`Ctrl-u`, `Ctrl-y`, `Ctrl-c`
   work in both modes.
 - **VISUAL** — `v`/`V` from NORMAL; motions extend, `d x c y p` act on it.

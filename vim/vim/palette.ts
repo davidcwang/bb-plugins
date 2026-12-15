@@ -1,7 +1,8 @@
 // Vim-style keys inside BB's palettes (Cmd+K quick palette, Cmd+Shift+P
-// command palette). A palette opens in PALETTE (normal) mode: plain j/k move,
-// Enter runs, gg/G jump, `i` or `/` switches to typing. Esc while typing goes
-// back to PALETTE mode; Esc in PALETTE mode closes the palette (BB's default).
+// command palette). A palette opens in typing mode so the query can be typed
+// right away. Esc switches to PALETTE (normal) mode: plain j/k move, Enter
+// runs, gg/G jump, `i` or `/` switches back to typing. Esc in PALETTE mode
+// closes the palette (BB's default).
 // Ctrl-j/k/n/p/d/u/y/c work in both modes.
 import { isEscape, sendKey } from "./dom";
 import { getState, setState } from "./store";
@@ -24,12 +25,12 @@ export function activePaletteInput(): HTMLElement | null {
   return null;
 }
 
-/** Call whenever a palette input is focused: a new palette starts in PALETTE mode. */
+/** Call whenever a palette input is focused: a new palette starts in typing mode. */
 export function syncPaletteMode(input: HTMLElement): void {
   const { mode } = getState();
   if (input !== currentInput || (mode !== "palette" && mode !== "palette-insert")) {
     currentInput = input;
-    setState({ mode: "palette", pending: "" });
+    setState({ mode: "palette-insert", pending: "" });
   }
 }
 

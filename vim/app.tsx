@@ -44,14 +44,14 @@ const HELP: Array<[string, Array<[string, string]>]> = [
     ],
   ],
   [
-    "Palettes (Cmd+K, Cmd+Shift+P) — open in PALETTE mode",
+    "Palettes (Cmd+K, Cmd+Shift+P) — open typing; Esc for PALETTE mode",
     [
       ["j / k", "next / previous item"],
       ["gg / G", "first / last item"],
       ["Enter / l / o", "run the selected item"],
       ["i  a  /", "type in the search field"],
-      ["Esc (typing)", "back to PALETTE mode"],
-      ["Esc / Ctrl-c", "close"],
+      ["Esc (typing)", "to PALETTE mode"],
+      ["Esc (PALETTE) / Ctrl-c", "close"],
       ["Ctrl-j/k  Ctrl-n/p  Ctrl-d/u  Ctrl-y", "work in both modes"],
     ],
   ],
