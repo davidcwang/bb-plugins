@@ -58,20 +58,29 @@ function ReuseCheckoutDefault() {
     const hostId = selectedHostId(env);
     let finished = false;
     void (async () => {
-      const envs = await sdk.environments.list({
-        projectId,
-        environmentProviderId: CHECKOUT_PROVIDER,
-        status: "ready",
-        signal: controller.signal,
-      });
+      const [envs, project] = await Promise.all([
+        sdk.environments.list({
+          projectId,
+          environmentProviderId: CHECKOUT_PROVIDER,
+          status: "ready",
+          signal: controller.signal,
+        }),
+        sdk.projects.get({ projectId, signal: controller.signal }),
+      ]);
       const live = envs.filter(
         (e) => e.lifecycle.phase === "active" && e.hostLifecycle === "active",
       );
       if (controller.signal.aborted || live.length === 0) return;
-      // Prefer the machine already selected, then the most recently used.
+      // A checkout can also be pointed at another path, such as a sibling
+      // worktree. Those are one-off environments, so the project's own source
+      // path wins, then the machine already selected, then the most recent.
+      const isSource = (e: (typeof live)[number]) =>
+        project.sources.some((s) => s.hostId === e.hostId && s.path === e.path);
       live.sort(
         (a, b) =>
-          Number(b.hostId === hostId) - Number(a.hostId === hostId) || b.updatedAt - a.updatedAt,
+          Number(isSource(b)) - Number(isSource(a)) ||
+          Number(b.hostId === hostId) - Number(a.hostId === hostId) ||
+          b.updatedAt - a.updatedAt,
       );
       const settled = await composer.setSelection({
         environment: { type: "reuse", environmentId: live[0].id },
